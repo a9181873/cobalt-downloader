@@ -1,0 +1,13 @@
+# 絕對排除私人下載影片與帳號憑證 (Cookies / 密碼設定)
+downloads/*
+!downloads/.keep
+data/*
+!data/.keep
+cookies.txt
+.env
+*.log
+node_modules/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

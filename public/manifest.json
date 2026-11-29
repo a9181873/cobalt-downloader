@@ -1,0 +1,28 @@
+{
+  "name": "Cobalt 自用媒體下載器",
+  "short_name": "Cobalt",
+  "description": "無廣告、無追蹤的自用影片與音訊下載工具 (支援 YouTube, IG, TikTok, X)",
+  "start_url": "/?source=pwa",
+  "display": "standalone",
+  "background_color": "#0b0d12",
+  "theme_color": "#0b0d12",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "share_target": {
+    "action": "/",
+    "method": "GET",
+    "enctype": "application/x-www-form-urlencoded",
+    "params": {
+      "title": "title",
+      "text": "text",
+      "url": "url"
+    }
+  }
+}

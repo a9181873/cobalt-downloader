@@ -1,2 +1,58 @@
-# cobalt-downloader
-copy
+﻿# Cobalt Dual-Engine Self-Hosted Media Downloader (+ MCP Server)
+
+一個無廣告、無追蹤器的個人自架媒體下載工具，結合 **`yt-dlp` (1,800+ 網站)**、**原生 Meta Threads 解析引擎 (`threads.com` / `threads.net`)** 與 **官方 `cobalt` 容器備援引擎**，並內建 **Model Context Protocol (MCP)** 伺服器供 AI Agent（如 Hermes Agent、Claude、Cursor）直接呼叫。
+
+---
+
+## ✨ 功能特色
+
+- **廣泛平台支援**：YouTube (含 4K / Shorts)、Meta Threads (單影片 / 單圖 / 多圖輪播 / 短網址)、Instagram、TikTok、X (Twitter)、Bilibili、Facebook、Reddit、SoundCloud 等。
+- **即時串流進度與真取消鈕**：網頁顯示即時下載百分比、網速與剩餘時間，按取消會同步終止後端程序並清理暫存。
+- **手機友善 PWA 介面**：支援 iPhone (Safari 加入主畫面 / iOS 捷徑) 與 Android (Chrome 安裝應用程式與系統原生分享選單)。
+- **資安防護**：內建 SSRF 私有網段阻擋、128-bit 下載通道憑證、`ACCESS_TOKEN` 密碼驗證與防暴力破解、自動定期清理過期暫存檔 (`FILE_RETENTION_DAYS`)。
+- **AI Agent 整合 (MCP)**：內附零依賴 `mcp-server.js` 與 `SKILL.md`，讓 AI Agent 一句話下載影片或抽取 MP3 音訊進行逐字稿摘要。
+
+---
+
+## 🚀 快速開始
+
+### 1. 本機直接執行 (Windows / macOS / Linux)
+確保系統已安裝 **Node.js (18+)**、**Python 3**、**FFmpeg** 與 `yt-dlp` (`pip install -U "yt-dlp[default]"`):
+
+```bash
+node server.js
+# 瀏覽器開啟 http://localhost:3000
+```
+Windows 使用者可直接雙擊 `start-local.bat` 啟動。
+
+### 2. Docker / Synology NAS 部署
+1. 複製 `.env.example` 為 `.env` 並設定你的專屬 `ACCESS_TOKEN` 密碼。
+2. 啟動雙引擎容器：
+   ```bash
+   docker compose up -d --build
+   ```
+3. 連線至 `http://localhost:13000`（若透過反向代理公開至外網，請務必設定 `ACCESS_TOKEN` 並搭配 HTTPS）。
+
+### 3. 串接 AI Agent (MCP)
+在支援 MCP 的 AI Agent 設定檔 (`config.yaml` 或 `mcp_config.json`) 加入：
+
+```yaml
+mcp_servers:
+  cobalt-downloader:
+    command: "node"
+    args:
+      - "/path/to/cobalt-downloader/mcp-server.js"
+    env:
+      COBALT_API_URL: "https://your-domain.example.com"
+      COBALT_ACCESS_TOKEN: "your_access_token"
+      COBALT_SAVE_DIR: "/path/to/downloads"
+    timeout: 180
+    enabled: true
+```
+
+---
+
+## ⚖️ 免責聲明與授權 (Disclaimer & License)
+
+- 本專案程式碼以 [MIT License](LICENSE) 開源釋出，**僅供個人學習、技術研究與備份自己擁有合法權利之媒體內容使用**。
+- 請遵守各影音平台之服務條款與當地著作權法規，切勿用於下載或散佈未經授權之受版權保護內容；使用者須自行承擔使用本工具之一切法律責任。

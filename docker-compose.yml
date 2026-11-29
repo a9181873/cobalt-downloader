@@ -1,0 +1,36 @@
+services:
+  cobalt-app:
+    build: .
+    container_name: cobalt-app
+    user: "0:0"
+    init: true
+    restart: unless-stopped
+    ports:
+      - "13000:3000/tcp"
+    environment:
+      - PORT=3000
+      - COBALT_UPSTREAM_URL=http://cobalt-api:9000/
+      - ACCESS_TOKEN=${ACCESS_TOKEN:-}
+      - FILE_RETENTION_DAYS=7
+      - MAX_FILESIZE=4G
+    volumes:
+      - ./server.js:/app/server.js:ro
+      - ./public:/app/public:ro
+      - ./plugins:/app/plugins:ro
+      - ./downloads:/app/downloads
+      - ./data:/app/data
+    depends_on:
+      - cobalt-api
+
+  cobalt-api:
+    image: ghcr.io/imputnet/cobalt:latest
+    container_name: cobalt-api
+    init: true
+    read_only: true
+    restart: unless-stopped
+    expose:
+      - "9000"
+    environment:
+      - API_URL=http://cobalt-api:9000/
+      - CORS_WILDCARD=0
+      - DURATION_LIMIT=10800

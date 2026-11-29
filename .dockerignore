@@ -1,0 +1,6 @@
+downloads/
+data/
+node_modules/
+*.log
+.git/
+cookies.txt

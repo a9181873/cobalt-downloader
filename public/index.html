@@ -1,0 +1,2008 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <!-- MANDATORY: Declare support for both light and dark themes + FOUC prevention -->
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try { document.querySelector('meta[name="color-scheme"]').content = localStorage.getItem('color-scheme') ?? 'light dark'; } catch (_) {}
+  </script>
+  <meta name="theme-color" content="#0b0d12" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f8fafc" media="(prefers-color-scheme: light)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Cobalt">
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <title>cobalt — 自用媒體下載器</title>
+  <style>
+    :root {
+      --bg-canvas-light: #f8fafc;
+      --bg-canvas-dark: #090b10;
+      --bg-card-light: #ffffff;
+      --bg-card-dark: #121620;
+      --bg-elevated-light: #f1f5f9;
+      --bg-elevated-dark: #1a202e;
+      --text-primary-light: #0f172a;
+      --text-primary-dark: #f1f5f9;
+      --text-muted-light: #475569;
+      --text-muted-dark: #94a3b8;
+      --border-light: #cbd5e1;
+      --border-dark: #283145;
+      --brand-light: #0284c7;
+      --brand-dark: #38bdf8;
+      --brand-text-light: #ffffff;
+      --brand-text-dark: #062235;
+      --error-light: #d93025;
+      --error-dark: #f87171;
+      --error-bg-light: #fce8e6;
+      --error-bg-dark: #3b1818;
+      --valid-light: #15803d;
+      --valid-dark: #4ade80;
+
+      --bg-canvas: var(--bg-canvas-light);
+      --bg-card: var(--bg-card-light);
+      --bg-elevated: var(--bg-elevated-light);
+      --text-primary: var(--text-primary-light);
+      --text-muted: var(--text-muted-light);
+      --border-color: var(--border-light);
+      --color-brand: var(--brand-light);
+      --color-brand-text: var(--brand-text-light);
+      --color-error: var(--error-light);
+      --color-error-bg: var(--error-bg-light);
+      --color-valid: var(--valid-light);
+
+      /* MANDATORY: Fallback for browsers without light-dark() support */
+      @media (prefers-color-scheme: dark) {
+        --bg-canvas: var(--bg-canvas-dark);
+        --bg-card: var(--bg-card-dark);
+        --bg-elevated: var(--bg-elevated-dark);
+        --text-primary: var(--text-primary-dark);
+        --text-muted: var(--text-muted-dark);
+        --border-color: var(--border-dark);
+        --color-brand: var(--brand-dark);
+        --color-brand-text: var(--brand-text-dark);
+        --color-error: var(--error-dark);
+        --color-error-bg: var(--error-bg-dark);
+        --color-valid: var(--valid-dark);
+      }
+
+      @supports (color: light-dark(white, black)) {
+        --bg-canvas: light-dark(var(--bg-canvas-light), var(--bg-canvas-dark));
+        --bg-card: light-dark(var(--bg-card-light), var(--bg-card-dark));
+        --bg-elevated: light-dark(var(--bg-elevated-light), var(--bg-elevated-dark));
+        --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
+        --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
+        --border-color: light-dark(var(--border-light), var(--border-dark));
+        --color-brand: light-dark(var(--brand-light), var(--brand-dark));
+        --color-brand-text: light-dark(var(--brand-text-light), var(--brand-text-dark));
+        --color-error: light-dark(var(--error-light), var(--error-dark));
+        --color-error-bg: light-dark(var(--error-bg-light), var(--error-bg-dark));
+        --color-valid: light-dark(var(--valid-light), var(--valid-dark));
+      }
+
+      /* MANDATORY: Apply color-scheme to :root and map <meta name="color-scheme"> override */
+      color-scheme: light dark;
+      accent-color: var(--color-brand);
+
+      &:has(> head > meta[name="color-scheme"][content="dark"]) {
+        color-scheme: dark;
+      }
+      &:has(> head > meta[name="color-scheme"][content="light"]) {
+        color-scheme: light;
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif;
+      background-color: var(--bg-canvas);
+      color: var(--text-primary);
+      display: flex;
+      flex-direction: column;
+      padding: env(safe-area-inset-top, 12px) env(safe-area-inset-right, 16px) env(safe-area-inset-bottom, 24px) env(safe-area-inset-left, 16px);
+    }
+
+    /* Compact single-row persistent header (<12% viewport height) */
+    header {
+      max-width: 680px;
+      width: 100%;
+      margin: 6px auto 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 2px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-weight: 800;
+      font-size: 1.25rem;
+      letter-spacing: -0.03em;
+    }
+
+    .brand-icon {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+    }
+
+    .badge {
+      font-size: 0.73rem;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: var(--bg-elevated);
+      color: var(--color-brand);
+      border: 1px solid var(--border-color);
+      white-space: nowrap;
+    }
+
+    .nav-actions {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .icon-btn {
+      background: var(--bg-card);
+      color: var(--text-primary);
+      border: 1px solid var(--border-color);
+      border-radius: 10px;
+      padding: 7px 11px;
+      font-size: 0.83rem;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+      transition: transform 0.1s ease, border-color 0.15s ease;
+    }
+
+    .icon-btn:hover {
+      border-color: var(--color-brand);
+    }
+
+    .icon-btn:active {
+      transform: scale(0.97);
+    }
+
+    @media (max-width: 520px) {
+      .btn-label-desktop {
+        display: none;
+      }
+    }
+
+    main {
+      max-width: 680px;
+      width: 100%;
+      margin: auto;
+      padding: 14px 0 32px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .hero-title {
+      text-align: center;
+      margin: 0 0 2px;
+    }
+
+    .hero-title h1 {
+      font-size: clamp(1.45rem, 4vw, 1.95rem);
+      margin: 0 0 4px;
+      letter-spacing: -0.03em;
+    }
+
+    .hero-title p {
+      margin: 0;
+      color: var(--text-muted);
+      font-size: 0.85rem;
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-color);
+      border-radius: 18px;
+      padding: 18px;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.08);
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .field label {
+      font-weight: 700;
+      font-size: 0.88rem;
+    }
+
+    .hint {
+      display: block;
+      color: var(--text-muted);
+      font-size: 0.79rem;
+    }
+
+    /* Unified Cobalt Hero Input Bar */
+    .cobalt-bar {
+      display: flex;
+      gap: 8px;
+      align-items: stretch;
+      margin-top: 2px;
+    }
+
+    .input-shell {
+      position: relative;
+      flex: 1;
+      display: flex;
+      align-items: center;
+    }
+
+    .url-input-control {
+      width: 100%;
+      padding: 14px 86px 14px 15px;
+      font-size: 1rem;
+      border-radius: 13px;
+      border: 2px solid var(--border-color);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      outline: none;
+      transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .dialog-input {
+      padding: 12px 14px;
+    }
+
+    .url-input-control:focus {
+      border-color: var(--color-brand);
+    }
+
+    .inline-action-btn {
+      position: absolute;
+      right: 8px;
+      height: 34px;
+      padding: 0 11px;
+      border-radius: 9px;
+      border: 1px solid var(--border-color);
+      background: var(--bg-card);
+      color: var(--text-primary);
+      font-size: 0.82rem;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .inline-action-btn:hover {
+      border-color: var(--color-brand);
+    }
+
+    .btn-launch {
+      background: var(--color-brand);
+      color: var(--color-brand-text);
+      border: none;
+      border-radius: 13px;
+      padding: 0 22px;
+      font-size: 1rem;
+      font-weight: 800;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      white-space: nowrap;
+      box-shadow: 0 4px 14px rgba(56, 189, 248, 0.22);
+      transition: opacity 0.15s ease, transform 0.1s ease;
+    }
+
+    .btn-launch:disabled {
+      opacity: 0.55;
+      cursor: wait;
+    }
+
+    .btn-launch:active:not(:disabled) {
+      transform: scale(0.98);
+    }
+
+    @media (max-width: 500px) {
+      .cobalt-bar {
+        flex-direction: column;
+      }
+      .btn-launch {
+        padding: 13px 18px;
+      }
+    }
+
+    .error-msg {
+      display: none;
+      color: var(--color-error);
+      font-size: 0.84rem;
+      margin-top: 4px;
+      font-weight: 500;
+    }
+
+    /* Never show validation border/error when an input is empty (:not(:placeholder-shown)) */
+    .field:has(input:not(:placeholder-shown):is(:user-invalid, .user-invalid-fallback)) .error-msg,
+    input:not(:placeholder-shown):is(:user-invalid, .user-invalid-fallback) + .error-msg {
+      display: block;
+    }
+
+    input:not(:placeholder-shown):is(:user-invalid, .user-invalid-fallback) {
+      border-color: var(--color-error);
+      background-color: var(--color-error-bg);
+    }
+
+    input:not(:placeholder-shown):is(:user-valid, .user-valid-fallback) {
+      border-color: var(--color-valid);
+    }
+
+    /* Quick Mode & Quality Pill Row (1-tap selection, zero dropdown hunting) */
+    .quick-pills-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border-color);
+    }
+
+    .segmented {
+      display: inline-flex;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-color);
+      border-radius: 11px;
+      padding: 3px;
+      gap: 2px;
+    }
+
+    .segmented button {
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      padding: 7px 11px;
+      border-radius: 8px;
+      font-size: 0.83rem;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .segmented button[aria-pressed="true"] {
+      background: var(--bg-card);
+      color: var(--text-primary);
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.14);
+    }
+
+    .chip-group {
+      display: flex;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+
+    .chip {
+      border: 1px solid var(--border-color);
+      background: var(--bg-elevated);
+      color: var(--text-muted);
+      padding: 6px 11px;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 700;
+      cursor: pointer;
+      transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+    }
+
+    .chip[aria-pressed="true"] {
+      background: var(--color-brand);
+      color: var(--color-brand-text);
+      border-color: var(--color-brand);
+    }
+
+    /* Media Preview Card */
+    .preview-card {
+      display: none;
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-color);
+      gap: 12px;
+      align-items: center;
+    }
+
+    .preview-card.active {
+      display: flex;
+    }
+
+    .preview-thumb {
+      width: 88px;
+      height: 50px;
+      border-radius: 8px;
+      object-fit: cover;
+      background: #000;
+      flex-shrink: 0;
+    }
+
+    .preview-meta {
+      overflow: hidden;
+      flex: 1;
+    }
+
+    .preview-title {
+      font-weight: 700;
+      font-size: 0.88rem;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .preview-sub {
+      font-size: 0.77rem;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    /* Native <progress> styled per modern-web-guidance */
+    progress {
+      appearance: none;
+      border: 0 solid;
+      overflow: clip;
+      inline-size: 100%;
+      block-size: 8px;
+      container-type: inline-size;
+      --progress-bar-radius: 1e5px;
+      --progress-bar-track: var(--border-color);
+      --progress-bar-fill: var(--color-brand);
+      --progress-bar-indeterminate-size: 30%;
+      --progress-bar-indeterminate-animation-duration: 1.4s;
+      border-radius: var(--progress-bar-radius);
+      background: var(--progress-bar-track);
+
+      @media (prefers-reduced-motion: reduce) {
+        --progress-bar-indeterminate-animation-duration: 10s;
+      }
+    }
+
+    progress:indeterminate {
+      --progress-bar-animation: progress-bar-indeterminate var(--progress-bar-indeterminate-animation-duration) infinite linear;
+    }
+
+    progress::-webkit-progress-bar {
+      background: transparent;
+    }
+
+    progress::-webkit-progress-value {
+      background: var(--progress-bar-fill);
+      border-radius: var(--progress-bar-radius);
+      transition: inline-size 0.22s ease;
+      animation: var(--progress-bar-animation, revert-rule);
+    }
+
+    progress::-moz-progress-bar {
+      background: var(--progress-bar-fill);
+      border-radius: var(--progress-bar-radius);
+      transition: inline-size 0.22s ease;
+      animation: var(--progress-bar-animation, revert-rule);
+    }
+
+    @keyframes progress-bar-indeterminate {
+      from, to {
+        inline-size: var(--progress-bar-indeterminate-size);
+        margin-right: auto;
+      }
+      from { translate: -100%; }
+      to { translate: 100cqi; }
+    }
+
+    /* Status & Progress Panel */
+    .status-box {
+      display: none;
+      flex-direction: column;
+      margin-top: 14px;
+      padding: 13px 15px;
+      border-radius: 13px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-color);
+      gap: 10px;
+    }
+
+    .status-box.active {
+      display: flex;
+    }
+
+    .status-box.error {
+      border-color: var(--color-error);
+      background: var(--color-error-bg);
+      color: var(--color-error);
+    }
+
+    .status-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .status-actions {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    .btn-secondary {
+      background: var(--bg-card);
+      color: var(--text-primary);
+      border: 1px solid var(--border-color);
+      border-radius: 10px;
+      padding: 8px 13px;
+      font-size: 0.85rem;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .btn-secondary:hover {
+      border-color: var(--color-brand);
+    }
+
+    .download-link-btn {
+      background: var(--color-valid);
+      color: #052e16;
+      text-decoration: none;
+      padding: 9px 15px;
+      border-radius: 10px;
+      font-weight: 800;
+      font-size: 0.88rem;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      border: none;
+      cursor: pointer;
+    }
+
+    /* Advanced Accordion */
+    details.advanced-panel {
+      margin-top: 12px;
+      border: 1px solid var(--border-color);
+      border-radius: 12px;
+      background: var(--bg-elevated);
+      padding: 9px 13px;
+    }
+
+    details.advanced-panel summary {
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 0.83rem;
+      color: var(--text-muted);
+      user-select: none;
+    }
+
+    .advanced-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 10px;
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border-color);
+    }
+
+    .option-group {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .option-group label {
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: var(--text-muted);
+    }
+
+    select.select-control {
+      padding: 8px 10px;
+      border-radius: 9px;
+      border: 1px solid var(--border-color);
+      background: var(--bg-card);
+      color: var(--text-primary);
+      font-size: 0.85rem;
+      font-weight: 600;
+    }
+
+    .checkbox-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 0.83rem;
+      font-weight: 600;
+      cursor: pointer;
+      margin-top: 6px;
+    }
+
+    /* History List */
+    .history-list {
+      list-style: none;
+      padding: 0;
+      margin: 10px 0 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .history-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 11px;
+      background: var(--bg-elevated);
+      font-size: 0.86rem;
+    }
+
+    .history-info {
+      overflow: hidden;
+      flex: 1;
+    }
+
+    .history-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 700;
+      display: block;
+    }
+
+    .history-meta {
+      font-size: 0.75rem;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    .history-actions {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+      flex-shrink: 0;
+    }
+
+    /* Modal Dialogs */
+    dialog {
+      max-width: 550px;
+      width: calc(100% - 24px);
+      background: var(--bg-card);
+      color: var(--text-primary);
+      border: 1px solid var(--border-color);
+      border-radius: 18px;
+      padding: 20px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+    }
+
+    dialog::backdrop {
+      background-color: rgba(0, 0, 0, 0.55);
+      backdrop-filter: blur(3px);
+    }
+
+    .dialog-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 14px;
+    }
+
+    .dialog-header h2 {
+      margin: 0;
+      font-size: 1.12rem;
+    }
+
+    .dialog-section {
+      margin-bottom: 15px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border-color);
+    }
+
+    .dialog-section:last-of-type {
+      border-bottom: none;
+      margin-bottom: 0;
+      padding-bottom: 0;
+    }
+
+    .code-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      margin: 6px 0;
+    }
+
+    .code-pill {
+      flex: 1;
+      padding: 9px 12px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-color);
+      border-radius: 9px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.82rem;
+      word-break: break-all;
+    }
+
+    .steps-ol {
+      margin: 8px 0 0;
+      padding-left: 20px;
+      line-height: 1.55;
+      font-size: 0.87rem;
+    }
+
+    .visually-hidden:where(:not(:focus-within, :active)) {
+      position: absolute !important;
+      clip-path: inset(50%) !important;
+      overflow: hidden !important;
+      width: 1px !important;
+      height: 1px !important;
+      margin: -1px !important;
+      padding: 0 !important;
+      border: 0 !important;
+      white-space: nowrap !important;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <img src="/icon.svg" width="30" height="30" alt="" class="brand-icon" aria-hidden="true">
+      <span>cobalt</span>
+      <span class="badge" id="engineBadge">🟢 就緒</span>
+    </div>
+    <div class="nav-actions">
+      <button type="button" class="icon-btn" id="openFolderBtn" style="display: none;" title="在電腦打開下載資料夾">
+        📂 <span class="btn-label-desktop">開啟資料夾</span>
+      </button>
+      <button type="button" class="icon-btn" id="openMobileBtn">
+        📱 <span class="btn-label-desktop">手機連線</span>
+      </button>
+      <button type="button" class="icon-btn" id="openSettingsBtn">
+        ⚙️ <span class="btn-label-desktop">設定</span>
+      </button>
+    </div>
+  </header>
+
+  <main>
+    <div class="hero-title">
+      <h1>貼上連結，立即下載</h1>
+      <p>YouTube • Instagram • TikTok • X • Threads • Bilibili 等 1,800+ 網站無廣告下載</p>
+    </div>
+
+    <section class="card" aria-label="媒體下載區">
+      <form id="downloadForm" novalidate>
+        <div class="field">
+          <label for="mediaUrl" class="visually-hidden">媒體網址 (URL)</label>
+          <!-- MANDATORY: Format hint placed above input -->
+          <span id="url-hint" class="hint">支援直接按 Ctrl+V 貼上網址，自動預覽縮圖並記憶你的畫質偏好</span>
+          <div class="cobalt-bar">
+            <div class="input-shell">
+              <input
+                type="url"
+                id="mediaUrl"
+                name="mediaUrl"
+                class="url-input-control"
+                placeholder="貼上影片或音樂連結 (https://...)"
+                pattern="https?://.+"
+                autocomplete="off"
+                autocapitalize="off"
+                spellcheck="false"
+                aria-describedby="url-hint"
+                data-error="url-error"
+                aria-invalid="false"
+              >
+              <button type="button" class="inline-action-btn" id="smartInlineBtn" title="貼上或清除">
+                📋 貼上
+              </button>
+            </div>
+            <button type="submit" class="btn-launch" id="submitBtn">
+              <span>&gt;&gt; 下載</span>
+            </button>
+          </div>
+          <div id="url-error" class="error-msg">
+            <span role="img" aria-label="Error">❌</span> 請輸入以 https:// 或 http:// 開頭的完整影片或音訊網址。
+          </div>
+        </div>
+
+        <!-- Media Preview Banner -->
+        <div id="previewCard" class="preview-card" aria-live="polite">
+          <img id="previewThumb" class="preview-thumb" width="88" height="50" src="/icon.svg" alt="" referrerpolicy="no-referrer">
+          <div class="preview-meta">
+            <div id="previewTitle" class="preview-title">正在讀取影片資訊...</div>
+            <div id="previewSub" class="preview-sub"></div>
+          </div>
+        </div>
+
+        <!-- 1-Tap Mode & Quality Quick Bar -->
+        <div class="quick-pills-bar">
+          <div class="segmented" role="group" aria-label="下載模式">
+            <button type="button" data-mode="auto" aria-pressed="true">🎬 影片</button>
+            <button type="button" data-mode="audio" aria-pressed="false">🎵 音訊</button>
+            <button type="button" data-mode="mute" aria-pressed="false">🔇 靜音</button>
+            <button type="button" data-mode="gif" aria-pressed="false">🎞️ GIF</button>
+          </div>
+
+          <!-- Video Quality Quick Chips -->
+          <div class="chip-group" id="videoChips" role="group" aria-label="快速畫質選擇">
+            <button type="button" class="chip" data-q="max" aria-pressed="false">Max</button>
+            <button type="button" class="chip" data-q="2160" aria-pressed="false">4K</button>
+            <button type="button" class="chip" data-q="1080" aria-pressed="true">1080p</button>
+            <button type="button" class="chip" data-q="720" aria-pressed="false">720p</button>
+            <button type="button" class="chip" data-q="480" aria-pressed="false">480p</button>
+          </div>
+
+          <!-- Audio Format Quick Chips -->
+          <div class="chip-group" id="audioChips" role="group" aria-label="快速音訊格式" style="display: none;">
+            <button type="button" class="chip" data-af="mp3" aria-pressed="true">MP3</button>
+            <button type="button" class="chip" data-af="best" aria-pressed="false">M4A 原音</button>
+            <button type="button" class="chip" data-af="wav" aria-pressed="false">WAV 無損</button>
+            <button type="button" class="chip" data-af="opus" aria-pressed="false">OPUS</button>
+          </div>
+        </div>
+
+        <!-- Secondary / Pro Settings tucked cleanly inside <details> -->
+        <details class="advanced-panel">
+          <summary>🛠️ 更多細項設定 (H.264/AV1 編碼、位元率、內嵌字幕、登入憑證、雙引擎切換)</summary>
+          <div class="advanced-grid">
+            <div class="option-group">
+              <label for="videoQuality">完整畫質清單</label>
+              <select id="videoQuality" class="select-control">
+                <option value="max">最高畫質 (8K / 4K Max)</option>
+                <option value="2160">2160p (4K UHD)</option>
+                <option value="1440">1440p (2K QHD)</option>
+                <option value="1080" selected>1080p (Full HD)</option>
+                <option value="720">720p (HD)</option>
+                <option value="480">480p</option>
+                <option value="360">360p (省流量)</option>
+              </select>
+            </div>
+
+            <div class="option-group">
+              <label for="youtubeVideoCodec">影片編碼 (Codec)</label>
+              <select id="youtubeVideoCodec" class="select-control">
+                <option value="h264" selected>H.264 (iPhone / 剪輯最相容)</option>
+                <option value="av1">AV1 (畫質最高/檔案小)</option>
+                <option value="vp9">VP9 (支援 4K HDR)</option>
+              </select>
+            </div>
+
+            <div class="option-group">
+              <label for="containerSelect">封裝格式</label>
+              <select id="containerSelect" class="select-control">
+                <option value="mp4" selected>MP4 (通用)</option>
+                <option value="mkv">MKV</option>
+                <option value="webm">WebM</option>
+              </select>
+            </div>
+
+            <div class="option-group">
+              <label for="audioFormat">音訊格式</label>
+              <select id="audioFormat" class="select-control">
+                <option value="mp3" selected>MP3 (最通用)</option>
+                <option value="best">M4A (原始最佳音質)</option>
+                <option value="wav">WAV (無損)</option>
+                <option value="ogg">OGG</option>
+                <option value="opus">OPUS</option>
+              </select>
+            </div>
+
+            <div class="option-group">
+              <label for="audioBitrate">音訊位元率</label>
+              <select id="audioBitrate" class="select-control">
+                <option value="320" selected>320 kbps (最高音質)</option>
+                <option value="256">256 kbps</option>
+                <option value="128">128 kbps</option>
+                <option value="96">96 kbps</option>
+              </select>
+            </div>
+
+            <div class="option-group">
+              <label for="filenameStyle">檔名風格</label>
+              <select id="filenameStyle" class="select-control">
+                <option value="pretty" selected>Pretty (乾淨影片標題)</option>
+                <option value="classic">Classic (平台_ID_標題)</option>
+                <option value="basic">Basic (標題_畫質)</option>
+                <option value="nerdy">Nerdy (含編碼參數)</option>
+              </select>
+            </div>
+
+            <div class="option-group">
+              <label for="subtitleLang">內嵌字幕 (CC)</label>
+              <select id="subtitleLang" class="select-control">
+                <option value="none" selected>不嵌入字幕</option>
+                <option value="zh-TW,zh-Hant,zh">繁體中文優先</option>
+                <option value="en">英文 (English)</option>
+                <option value="ja">日文 (日本語)</option>
+              </select>
+            </div>
+
+            <div class="option-group">
+              <label for="cookieSource">登入憑證 (Cookies)</label>
+              <select id="cookieSource" class="select-control">
+                <option value="none" selected>自動 (若有 cookies.txt 則套用)</option>
+                <option value="edge">借用本機 Edge 登入狀態</option>
+                <option value="chrome">借用本機 Chrome 登入狀態</option>
+                <option value="firefox">借用本機 Firefox 登入狀態</option>
+                <option value="file">強制使用伺服器 cookies.txt</option>
+              </select>
+            </div>
+
+            <div class="option-group">
+              <label for="engineModeSelect">下載核心引擎</label>
+              <select id="engineModeSelect" class="select-control">
+                <option value="auto" selected>雙引擎自動 (1800+ 站台 + 備援)</option>
+                <option value="yt-dlp">萬用引擎 (yt-dlp)</option>
+                <option value="cobalt-official">官方原版 Cobalt 引擎</option>
+              </select>
+            </div>
+          </div>
+
+          <div style="display: flex; gap: 18px; flex-wrap: wrap; margin-top: 8px;">
+            <label class="checkbox-row">
+              <input type="checkbox" id="autoPasteDownload">
+              點「貼上」時自動啟動下載
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="disableMetadata">
+              移除檔案中繼資料 (Metadata)
+            </label>
+          </div>
+        </details>
+      </form>
+
+      <!-- Live Progress & Result Box -->
+      <div id="statusBox" class="status-box" role="status" aria-live="polite">
+        <div class="status-row">
+          <div id="statusText" style="font-weight: 600; font-size: 0.9rem;">準備中...</div>
+          <div class="status-actions">
+            <button type="button" class="btn-secondary" id="cancelBtn" style="display: none;">✕ 取消</button>
+            <button type="button" class="btn-secondary" id="shareFileBtn" style="display: none;">📤 分享/存手機</button>
+            <a id="downloadActionBtn" class="download-link-btn" href="#" download style="display: none;">💾 儲存檔案</a>
+          </div>
+        </div>
+        <progress id="downloadProgress" max="100" aria-labelledby="statusText" hidden></progress>
+      </div>
+    </section>
+
+    <section class="card" id="historyCard" style="display: none;" aria-label="下載紀錄">
+      <div style="display: flex; justify-content: space-between; align-items: center;">
+        <strong style="font-size: 0.92rem;">最近下載紀錄</strong>
+        <button type="button" class="btn-secondary" id="clearHistoryBtn" style="padding: 4px 10px; font-size: 0.76rem;">清空紀錄</button>
+      </div>
+      <ul class="history-list" id="historyList"></ul>
+    </section>
+  </main>
+
+  <!-- Mobile (iPhone & Android) Guide Modal -->
+  <dialog id="mobileGuideDialog" closedby="any" aria-labelledby="mobileGuideTitle">
+    <div class="dialog-header">
+      <h2 id="mobileGuideTitle">📱 iPhone 與 Android 手機連線指南</h2>
+      <form method="dialog">
+        <button type="submit" class="icon-btn">關閉</button>
+      </form>
+    </div>
+
+    <div class="dialog-section">
+      <strong>📡 手機直連網址</strong>
+      <div class="code-row">
+        <code class="code-pill" id="lanUrlDisplay">載入中...</code>
+        <button type="button" class="btn-secondary" id="copyLanUrlBtn">複製</button>
+      </div>
+      <p style="margin: 4px 0 0; font-size: 0.8rem; color: var(--text-muted);">
+        💡 若以 <code>http://</code> 區網開啟，請長按輸入框選「貼上」；部署到 Synology NAS 後搭配 Tailscale HTTPS 或群暉反向代理 HTTPS，即可解鎖一鍵讀取剪貼簿與 PWA 安裝。
+      </p>
+    </div>
+
+    <div class="dialog-section">
+      <strong>🍎 iPhone (iOS) 推薦用法</strong>
+      <ol class="steps-ol">
+        <li><strong>加入主畫面</strong>：Safari 打開上方網址 → 點底部「分享」→「加入主畫面」。</li>
+        <li><strong>iOS「捷徑」一鍵分享下載（不受 HTTP 限制，最推薦！）</strong>：
+          <ul style="margin-top: 4px; padding-left: 18px;">
+            <li>捷徑新增「取得 URL 的內容」，方法選 <code>POST</code>，網址填：<code id="shortcutApiUrl">http://你的IP:3000/api/cobalt</code></li>
+            <li>標頭加 <code>Accept: application/json</code>（若有設密碼再加 <code>Authorization: Bearer 你的密碼</code>）</li>
+            <li>JSON 內文新增 <code>url</code> = 「捷徑輸入」→ 取得詞典鍵 <code>url</code> → 取得 URL 內容 → 儲存到相簿！</li>
+          </ul>
+        </li>
+      </ol>
+    </div>
+
+    <div class="dialog-section">
+      <strong>🤖 Android 推薦用法</strong>
+      <ol class="steps-ol">
+        <li>Chrome 打開上方網址 → 右上角「⋮」→「加到主畫面 / 安裝應用程式」。</li>
+        <li>在 YouTube / IG / TikTok 按「分享」選擇「Cobalt」，自動帶入連結與預覽！</li>
+      </ol>
+    </div>
+  </dialog>
+
+  <!-- Settings Dialog (Theme, Access Token, Custom API, Cookies) -->
+  <dialog id="settingsDialog" closedby="any" aria-labelledby="settingsTitle">
+    <div class="dialog-header">
+      <h2 id="settingsTitle">⚙️ 偏好與伺服器設定</h2>
+      <form method="dialog">
+        <button type="submit" class="icon-btn">關閉</button>
+      </form>
+    </div>
+
+    <div class="dialog-section">
+      <strong>🎨 外觀主題</strong>
+      <div style="margin-top: 8px;">
+        <div class="segmented" role="group" aria-label="外觀主題選擇" id="themeSegmented">
+          <button type="button" data-theme="system" aria-pressed="true">跟隨系統</button>
+          <button type="button" data-theme="light" aria-pressed="false">☀️ 淺色</button>
+          <button type="button" data-theme="dark" aria-pressed="false">🌙 深色</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="dialog-section" id="tokenSection">
+      <strong>🔐 存取密碼 (ACCESS_TOKEN)</strong>
+      <p id="tokenStatus" style="margin: 5px 0 8px; font-size: 0.82rem; color: var(--text-muted);">
+        若伺服器有設定 ACCESS_TOKEN，請在此輸入密碼驗證。
+      </p>
+      <div class="cobalt-bar">
+        <input type="password" id="accessTokenInput" class="url-input-control dialog-input" autocomplete="current-password" placeholder="輸入伺服器 ACCESS_TOKEN">
+        <button type="button" class="btn-launch" id="saveTokenBtn" style="padding: 0 16px; font-size: 0.9rem;">驗證儲存</button>
+      </div>
+    </div>
+
+    <div class="dialog-section">
+      <strong>🍪 伺服器 cookies.txt 憑證（獨立加密資料夾保存）</strong>
+      <p style="margin: 5px 0 8px; font-size: 0.82rem; color: var(--text-muted);">
+        在 Synology NAS 上貼入 Netscape 格式 <code>cookies.txt</code>，手機下載 IG / X / YouTube 限制內容即可直接通行（獨立存放於 <code>data/</code>，不與下載共享資料夾混放）：
+      </p>
+      <textarea
+        id="cookiesTextArea"
+        class="url-input-control dialog-input"
+        rows="3"
+        placeholder="# Netscape HTTP Cookie File..."
+        style="font-family: ui-monospace, monospace; font-size: 0.78rem;"
+      ></textarea>
+      <div class="status-actions" style="margin-top: 8px;">
+        <button type="button" class="btn-secondary" id="clearCookiesBtn">🗑️ 清除憑證</button>
+        <button type="button" class="btn-secondary" id="uploadCookiesBtn">💾 儲存 cookies.txt</button>
+      </div>
+      <div id="cookieSaveMsg" style="font-size: 0.81rem; margin-top: 5px;"></div>
+    </div>
+
+    <div class="dialog-section">
+      <strong>🌐 自訂外部 Cobalt API（選填）</strong>
+      <div class="field" style="margin-top: 6px;">
+        <span id="api-hint" class="hint">留空即使用目前伺服器雙引擎；亦可指定其他 Cobalt API 網址</span>
+        <input
+          type="url"
+          id="customApiInput"
+          class="url-input-control dialog-input"
+          placeholder="留空 = 使用本伺服器 (/api/cobalt-stream)"
+          pattern="https?://.+"
+          aria-describedby="api-hint"
+          data-error="api-error"
+          aria-invalid="false"
+        >
+        <div id="api-error" class="error-msg">
+          <span role="img" aria-label="Error">❌</span> 請輸入以 http:// 或 https:// 開頭的有效網址。
+        </div>
+      </div>
+      <div class="status-actions" style="margin-top: 10px;">
+        <button type="button" class="btn-secondary" id="resetApiBtn">恢復預設</button>
+        <button type="button" class="btn-secondary" id="saveApiBtn">套用網址</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script>
+    // 1. Light-dismiss fallback for <dialog closedby="any">
+    document.querySelectorAll('dialog[closedby="any"]').forEach((dialog) => {
+      if (!('closedBy' in HTMLDialogElement.prototype)) {
+        dialog.addEventListener('click', (event) => {
+          if (event.target !== dialog) return;
+          const rect = dialog.getBoundingClientRect();
+          const inside = rect.top <= event.clientY && event.clientY <= rect.top + rect.height &&
+                         rect.left <= event.clientX && event.clientX <= rect.left + rect.width;
+          if (!inside) dialog.close();
+        });
+      }
+    });
+
+    // 2. Theme override sync (per dark-mode-toggle guide)
+    const themeMeta = document.querySelector('meta[name="color-scheme"]');
+    const themeBtns = document.querySelectorAll('#themeSegmented button[data-theme]');
+    function applyThemeUI(stored) {
+      const val = stored === 'light' || stored === 'dark' ? stored : 'light dark';
+      themeMeta.content = val;
+      const activeKey = stored === 'light' || stored === 'dark' ? stored : 'system';
+      themeBtns.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.theme === activeKey)));
+    }
+    applyThemeUI(localStorage.getItem('color-scheme'));
+    themeBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const t = btn.dataset.theme;
+        if (t === 'system') localStorage.removeItem('color-scheme');
+        else localStorage.setItem('color-scheme', t);
+        applyThemeUI(localStorage.getItem('color-scheme'));
+      });
+    });
+    window.addEventListener('storage', (e) => {
+      if (e.key === 'color-scheme') applyThemeUI(e.newValue);
+    });
+
+    // 3. Validate-input-after-interaction ARIA sync & live announcer
+    const linkError = (el, shown) => {
+      const errorId = el.dataset.error;
+      if (!errorId) return;
+      const ids = (el.getAttribute('aria-describedby') || '').split(/\s+/).filter((id) => id && id !== errorId);
+      if (shown) ids.push(errorId);
+      if (ids.length) el.setAttribute('aria-describedby', ids.join(' '));
+      else el.removeAttribute('aria-describedby');
+    };
+
+    const announcer = document.createElement('div');
+    announcer.setAttribute('aria-live', 'polite');
+    announcer.classList.add('visually-hidden');
+    document.body.append(announcer);
+    let announceTimer;
+    let announcedField;
+
+    const spokenText = (node) => {
+      const copy = node.cloneNode(true);
+      copy.querySelectorAll('[aria-hidden="true"]').forEach((n) => n.remove());
+      copy.querySelectorAll('[role="img"][aria-label]').forEach((n) => n.replaceWith(`${n.getAttribute('aria-label')}: `));
+      return copy.textContent.replace(/\s+/g, ' ').trim();
+    };
+
+    const announceError = (el) => {
+      const error = document.getElementById(el.dataset.error);
+      if (!error) return;
+      const label = el.labels?.[0] ? `${spokenText(el.labels[0])}: ` : '';
+      clearTimeout(announceTimer);
+      announcer.textContent = '';
+      announcedField = el;
+      announceTimer = setTimeout(() => { announcer.textContent = label + spokenText(error); }, 500);
+    };
+
+    const flagged = new WeakSet();
+    const announced = new WeakSet();
+    const syncAria = (el, announce = false) => {
+      if (!el.matches?.('input, select, textarea')) return;
+      const supportsUserInvalid = CSS.supports('selector(:user-invalid)');
+      const hasVal = Boolean(el.value && el.value.trim());
+      const invalid = hasVal && (supportsUserInvalid ? el.matches(':user-invalid') : el.classList.contains('user-invalid-fallback'));
+      if (invalid) {
+        if (announce && !announced.has(el)) {
+          announceError(el);
+          announced.add(el);
+        }
+        el.setAttribute('aria-invalid', 'true');
+        linkError(el, true);
+        flagged.add(el);
+      } else if (flagged.has(el) || el.getAttribute('aria-invalid') !== 'true') {
+        el.setAttribute('aria-invalid', 'false');
+        linkError(el, false);
+        flagged.delete(el);
+        announced.delete(el);
+        if (announcedField === el) {
+          clearTimeout(announceTimer);
+          announcer.textContent = '';
+        }
+      }
+    };
+
+    document.querySelectorAll('input, select, textarea').forEach((el) => syncAria(el));
+    document.addEventListener('blur', (e) => syncAria(e.target, true), true);
+    document.addEventListener('input', (e) => {
+      if (e.target.hasAttribute('aria-invalid')) syncAria(e.target);
+    });
+    document.addEventListener('change', (e) => syncAria(e.target, true), true);
+    document.addEventListener('invalid', (e) => {
+      announced.add(e.target);
+      syncAria(e.target);
+    }, true);
+
+    // 4. Core Application State & Persistent Preferences
+    const form = document.getElementById('downloadForm');
+    const urlInput = document.getElementById('mediaUrl');
+    const smartInlineBtn = document.getElementById('smartInlineBtn');
+    const submitBtn = document.getElementById('submitBtn');
+    const cancelBtn = document.getElementById('cancelBtn');
+    const shareFileBtn = document.getElementById('shareFileBtn');
+    const statusBox = document.getElementById('statusBox');
+    const statusText = document.getElementById('statusText');
+    const downloadProgress = document.getElementById('downloadProgress');
+    const downloadActionBtn = document.getElementById('downloadActionBtn');
+    const videoChips = document.getElementById('videoChips');
+    const audioChips = document.getElementById('audioChips');
+    const videoQualitySelect = document.getElementById('videoQuality');
+    const audioFormatSelect = document.getElementById('audioFormat');
+    const youtubeVideoCodecSelect = document.getElementById('youtubeVideoCodec');
+    const containerSelect = document.getElementById('containerSelect');
+    const audioBitrateSelect = document.getElementById('audioBitrate');
+    const filenameStyleSelect = document.getElementById('filenameStyle');
+    const subtitleLangSelect = document.getElementById('subtitleLang');
+    const cookieSourceSelect = document.getElementById('cookieSource');
+    const engineModeSelect = document.getElementById('engineModeSelect');
+    const autoPasteDownload = document.getElementById('autoPasteDownload');
+    const disableMetadata = document.getElementById('disableMetadata');
+    const previewCard = document.getElementById('previewCard');
+    const previewThumb = document.getElementById('previewThumb');
+    const previewTitle = document.getElementById('previewTitle');
+    const previewSub = document.getElementById('previewSub');
+    const engineBadge = document.getElementById('engineBadge');
+    const historyCard = document.getElementById('historyCard');
+    const historyList = document.getElementById('historyList');
+    const mobileGuideDialog = document.getElementById('mobileGuideDialog');
+    const settingsDialog = document.getElementById('settingsDialog');
+    const customApiInput = document.getElementById('customApiInput');
+
+    const STORAGE_KEY_API = 'cobalt_custom_api_url';
+    const STORAGE_KEY_TOKEN = 'cobalt_access_token';
+    const STORAGE_KEY_PREFS = 'cobalt_user_prefs_v1';
+    const STORAGE_KEY_HISTORY = 'cobalt_history_v1';
+
+    let currentMode = 'auto';
+    let previewTimer = null;
+    let previewSeq = 0;
+    let activeAbortController = null;
+
+    function formatBytes(bytes) {
+      if (!bytes || bytes <= 0) return '';
+      const units = ['B', 'KB', 'MB', 'GB'];
+      let i = 0;
+      let val = bytes;
+      while (val >= 1024 && i < units.length - 1) {
+        val /= 1024;
+        i += 1;
+      }
+      return `${val.toFixed(i > 1 ? 1 : 0)} ${units[i]}`;
+    }
+
+    function formatDuration(sec) {
+      if (!sec || isNaN(sec)) return '';
+      const h = Math.floor(sec / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      const s = Math.floor(sec % 60);
+      if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+      return `${m}:${String(s).padStart(2, '0')}`;
+    }
+
+    function savePrefs() {
+      try {
+        localStorage.setItem(STORAGE_KEY_PREFS, JSON.stringify({
+          mode: currentMode,
+          videoQuality: videoQualitySelect.value,
+          audioFormat: audioFormatSelect.value,
+          audioBitrate: audioBitrateSelect.value,
+          codec: youtubeVideoCodecSelect.value,
+          container: containerSelect.value,
+          filenameStyle: filenameStyleSelect.value,
+          autoPaste: autoPasteDownload.checked,
+          disableMetadata: disableMetadata.checked
+        }));
+      } catch (_) {}
+    }
+
+    function syncChipsFromControls() {
+      document.querySelectorAll('.segmented button[data-mode]').forEach((b) => {
+        b.setAttribute('aria-pressed', String(b.dataset.mode === currentMode));
+      });
+      videoChips.style.display = currentMode === 'audio' ? 'none' : 'flex';
+      audioChips.style.display = currentMode === 'audio' ? 'flex' : 'none';
+      videoChips.querySelectorAll('.chip').forEach((c) => {
+        c.setAttribute('aria-pressed', String(c.dataset.q === videoQualitySelect.value));
+      });
+      audioChips.querySelectorAll('.chip').forEach((c) => {
+        c.setAttribute('aria-pressed', String(c.dataset.af === audioFormatSelect.value));
+      });
+    }
+
+    function loadPrefs() {
+      try {
+        const p = JSON.parse(localStorage.getItem(STORAGE_KEY_PREFS) || '{}');
+        if (['auto', 'audio', 'mute', 'gif'].includes(p.mode)) currentMode = p.mode;
+        if (p.videoQuality) videoQualitySelect.value = p.videoQuality;
+        if (p.audioFormat) audioFormatSelect.value = p.audioFormat;
+        if (p.audioBitrate) audioBitrateSelect.value = p.audioBitrate;
+        if (p.codec) youtubeVideoCodecSelect.value = p.codec;
+        if (p.container) containerSelect.value = p.container;
+        if (p.filenameStyle) filenameStyleSelect.value = p.filenameStyle;
+        if (typeof p.autoPaste === 'boolean') autoPasteDownload.checked = p.autoPaste;
+        if (typeof p.disableMetadata === 'boolean') disableMetadata.checked = p.disableMetadata;
+      } catch (_) {}
+      syncChipsFromControls();
+    }
+
+    document.querySelectorAll('.segmented button[data-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        currentMode = btn.dataset.mode;
+        syncChipsFromControls();
+        savePrefs();
+      });
+    });
+
+    videoChips.querySelectorAll('.chip').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        videoQualitySelect.value = chip.dataset.q;
+        syncChipsFromControls();
+        savePrefs();
+      });
+    });
+
+    audioChips.querySelectorAll('.chip').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        audioFormatSelect.value = chip.dataset.af;
+        syncChipsFromControls();
+        savePrefs();
+      });
+    });
+
+    [videoQualitySelect, audioFormatSelect, youtubeVideoCodecSelect, containerSelect, audioBitrateSelect, filenameStyleSelect, autoPasteDownload, disableMetadata].forEach((el) => {
+      el.addEventListener('change', () => {
+        syncChipsFromControls();
+        savePrefs();
+      });
+    });
+
+    function extractCleanUrl(raw) {
+      if (!raw || typeof raw !== 'string') return '';
+      const match = raw.trim().match(/https?:\/\/[^\s<>"'，。！？；：（）【】「」『』]+/i);
+      if (!match) return raw.trim();
+      return match[0].replace(/[.,!?;:)'"\]>]+$/, '');
+    }
+
+    previewThumb.addEventListener('error', () => {
+      if (!previewThumb.src.endsWith('/icon.svg')) previewThumb.src = '/icon.svg';
+    });
+
+    engineBadge.addEventListener('click', () => {
+      settingsDialog.showModal();
+      setTimeout(() => document.getElementById('accessTokenInput').focus(), 50);
+    });
+    engineBadge.style.cursor = 'pointer';
+    engineBadge.title = '點擊開啟伺服器與密碼設定';
+
+    // Smart inline button: "📋 貼上" when empty, "✕" clear when URL is present
+    function updateInlineButton() {
+      const hasVal = urlInput.value.trim().length > 0;
+      smartInlineBtn.textContent = hasVal ? '✕ 清除' : '📋 貼上';
+    }
+
+    async function apiFetch(path, options = {}) {
+      const headers = new Headers(options.headers || {});
+      const token = localStorage.getItem(STORAGE_KEY_TOKEN);
+      if (token) headers.set('Authorization', `Bearer ${token}`);
+      const res = await fetch(path, { ...options, headers });
+      if (res.status === 401) {
+        document.getElementById('tokenStatus').textContent = '❌ 需要存取密碼或密碼錯誤，請輸入 ACCESS_TOKEN。';
+        if (!settingsDialog.open) settingsDialog.showModal();
+        throw new Error('需要存取密碼');
+      }
+      return res;
+    }
+
+    function safeHttpUrl(raw) {
+      try {
+        const u = new URL(raw, window.location.origin);
+        return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : null;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function normalizeDownloadUrl(rawUrl, customApi) {
+      const safe = safeHttpUrl(rawUrl);
+      if (!safe) return null;
+      if (customApi) return safe;
+      const parsed = new URL(safe);
+      if (parsed.pathname === '/tunnel' || parsed.pathname === '/upstream-tunnel') {
+        return `${window.location.origin}${parsed.pathname}${parsed.search}`;
+      }
+      return safe;
+    }
+
+    // Preview logic
+    async function triggerPreview(url) {
+      if (!/^https?:\/\/.+/i.test(url)) {
+        previewCard.className = 'preview-card';
+        return;
+      }
+      const seq = ++previewSeq;
+      previewCard.className = 'preview-card active';
+      previewTitle.textContent = '⏳ 正在預覽媒體標題與縮圖...';
+      previewSub.textContent = url;
+      previewThumb.src = '/icon.svg';
+
+      try {
+        const res = await apiFetch('/api/preview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url, cookieSource: cookieSourceSelect.value })
+        });
+        if (seq !== previewSeq) return;
+        if (!res.ok) {
+          previewCard.className = 'preview-card';
+          return;
+        }
+        const info = await res.json();
+        previewTitle.textContent = info.title || '媒體連結有效';
+        const dur = formatDuration(info.duration);
+        previewSub.textContent = [info.extractor, info.uploader, dur ? `⏱️ ${dur}` : ''].filter(Boolean).join(' • ');
+        const thumb = info.thumbnail ? safeHttpUrl(info.thumbnail) : null;
+        if (thumb) previewThumb.src = thumb;
+      } catch (_) {
+        if (seq === previewSeq) previewCard.className = 'preview-card';
+      }
+    }
+
+    // Automatically strip extra share text (Bilibili/小紅書/抖音/FB/Threads) when pasting directly into the input box
+    urlInput.addEventListener('paste', (e) => {
+      const text = e.clipboardData?.getData('text') || '';
+      const cleaned = extractCleanUrl(text);
+      if (cleaned && cleaned !== text.trim() && /^https?:\/\/.+/i.test(cleaned)) {
+        e.preventDefault();
+        urlInput.value = cleaned;
+        urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    });
+
+    urlInput.addEventListener('input', () => {
+      updateInlineButton();
+      if (!urlInput.value.trim()) {
+        urlInput.setAttribute('aria-invalid', 'false');
+        linkError(urlInput, false);
+      }
+      clearTimeout(previewTimer);
+      const val = urlInput.value.trim();
+      if (/^https?:\/\/.+/i.test(val)) {
+        previewTimer = setTimeout(() => triggerPreview(val), 400);
+      } else {
+        previewCard.className = 'preview-card';
+      }
+    });
+
+    smartInlineBtn.addEventListener('click', async () => {
+      if (urlInput.value.trim().length > 0) {
+        urlInput.value = '';
+        urlInput.setAttribute('aria-invalid', 'false');
+        linkError(urlInput, false);
+        previewCard.className = 'preview-card';
+        updateInlineButton();
+        urlInput.focus();
+        return;
+      }
+      if (!window.isSecureContext || !navigator.clipboard?.readText) {
+        statusBox.className = 'status-box active';
+        downloadActionBtn.style.display = 'none';
+        shareFileBtn.style.display = 'none';
+        downloadProgress.hidden = true;
+        statusText.textContent = 'ℹ️ 用 http:// 開啟時瀏覽器限制自動讀剪貼簿，請長按輸入框選「貼上」（或直接按 Ctrl+V）。';
+        urlInput.focus();
+        return;
+      }
+      try {
+        const text = await navigator.clipboard.readText();
+        if (text) {
+          urlInput.value = extractCleanUrl(text);
+          urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+          if (autoPasteDownload.checked && urlInput.value.trim() && urlInput.checkValidity()) {
+            form.requestSubmit();
+          }
+        }
+      } catch (_) {
+        urlInput.focus();
+      }
+    });
+
+    // Global paste convenience: pressing Ctrl+V anywhere on the main page pastes straight into URL bar
+    document.addEventListener('paste', (e) => {
+      const active = document.activeElement;
+      if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || settingsDialog.open)) return;
+      const text = e.clipboardData?.getData('text') || '';
+      const cleaned = extractCleanUrl(text);
+      if (/^https?:\/\/.+/i.test(cleaned)) {
+        e.preventDefault();
+        urlInput.value = cleaned;
+        urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+        if (autoPasteDownload.checked) form.requestSubmit();
+      }
+    });
+
+    // Persistent History Management
+    function getStoredHistory() {
+      try {
+        return JSON.parse(localStorage.getItem(STORAGE_KEY_HISTORY) || '[]');
+      } catch (_) {
+        return [];
+      }
+    }
+
+    function renderHistory() {
+      const items = getStoredHistory();
+      historyList.innerHTML = '';
+      if (!items.length) {
+        historyCard.style.display = 'none';
+        return;
+      }
+      historyCard.style.display = 'block';
+      items.forEach((item) => {
+        const li = document.createElement('li');
+        li.className = 'history-item';
+
+        const infoDiv = document.createElement('div');
+        infoDiv.className = 'history-info';
+
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'history-name';
+        nameSpan.textContent = item.filename || '媒體檔案';
+
+        const metaSpan = document.createElement('div');
+        metaSpan.className = 'history-meta';
+        metaSpan.textContent = [item.modeLabel, item.size ? formatBytes(item.size) : '', item.engine || ''].filter(Boolean).join(' • ');
+
+        infoDiv.append(nameSpan, metaSpan);
+
+        const actionsDiv = document.createElement('div');
+        actionsDiv.className = 'history-actions';
+
+        const safeUrl = safeHttpUrl(item.url);
+        if (safeUrl) {
+          const link = document.createElement('a');
+          link.className = 'download-link-btn';
+          link.style.padding = '6px 11px';
+          link.style.fontSize = '0.8rem';
+          link.href = safeUrl;
+          link.setAttribute('download', item.filename || '');
+          link.textContent = '⬇️ 儲存';
+          actionsDiv.append(link);
+        }
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn-secondary';
+        delBtn.style.padding = '6px 9px';
+        delBtn.title = '刪除紀錄與伺服器暫存檔';
+        delBtn.textContent = '🗑️';
+        delBtn.addEventListener('click', async () => {
+          if (item.id) {
+            try { await apiFetch(`/api/tunnel?id=${encodeURIComponent(item.id)}`, { method: 'DELETE' }); } catch (_) {}
+          }
+          const next = getStoredHistory().filter((x) => x.uid !== item.uid);
+          localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify(next));
+          renderHistory();
+        });
+        actionsDiv.append(delBtn);
+
+        li.append(infoDiv, actionsDiv);
+        historyList.append(li);
+      });
+    }
+
+    function pushHistory(entry) {
+      const list = getStoredHistory();
+      list.unshift({ uid: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, ...entry });
+      localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify(list.slice(0, 20)));
+      renderHistory();
+    }
+
+    document.getElementById('clearHistoryBtn').addEventListener('click', () => {
+      localStorage.removeItem(STORAGE_KEY_HISTORY);
+      renderHistory();
+    });
+
+    // Cancel active download
+    cancelBtn.addEventListener('click', () => {
+      if (activeAbortController) activeAbortController.abort();
+    });
+
+    // Mobile Web Share helper (great for iPhone Safari saving video to Photos!)
+    let latestResult = null;
+    shareFileBtn.addEventListener('click', async () => {
+      if (!latestResult) return;
+      try {
+        shareFileBtn.disabled = true;
+        shareFileBtn.textContent = '⏳ 準備檔案中...';
+        const resp = await fetch(latestResult.url);
+        const blob = await resp.blob();
+        const file = new File([blob], latestResult.filename, { type: blob.type || 'video/mp4' });
+        if (navigator.canShare && navigator.canShare({ files: [file] })) {
+          await navigator.share({ files: [file], title: latestResult.filename });
+        } else if (navigator.share) {
+          await navigator.share({ url: latestResult.url, title: latestResult.filename });
+        }
+      } catch (_) {} finally {
+        shareFileBtn.disabled = false;
+        shareFileBtn.textContent = '📤 分享/存手機';
+      }
+    });
+
+    function showSuccessResult(result, customApi) {
+      if (result.status === 'picker' && Array.isArray(result.picker) && result.picker.length > 0) {
+        downloadProgress.hidden = true;
+        statusText.textContent = `✅ 找到 ${result.picker.length} 個媒體項目，已加入下方列表！`;
+        result.picker.forEach((item, idx) => {
+          const finalUrl = normalizeDownloadUrl(item.url, customApi);
+          if (finalUrl) {
+            pushHistory({
+              id: item.id || '',
+              filename: item.filename || `項目 #${idx + 1}`,
+              url: finalUrl,
+              size: item.size || 0,
+              modeLabel: String(item.type || '多圖/影片'),
+              engine: result.engine || ''
+            });
+          }
+        });
+        return;
+      }
+
+      const finalUrl = normalizeDownloadUrl(result.url, customApi);
+      if (!finalUrl) throw new Error('伺服器回傳了無效的下載連結');
+      const filename = String(result.filename || 'media');
+      const sizeStr = result.size ? ` (${formatBytes(result.size)})` : '';
+
+      downloadProgress.value = 100;
+      setTimeout(() => { downloadProgress.hidden = true; }, 500);
+
+      statusText.textContent = `✅ 下載就緒：${filename}${sizeStr}`;
+      downloadActionBtn.href = finalUrl;
+      downloadActionBtn.setAttribute('download', filename);
+      downloadActionBtn.style.display = 'inline-flex';
+
+      latestResult = { url: finalUrl, filename };
+      const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+      if (isMobile && navigator.share) {
+        shareFileBtn.style.display = 'inline-flex';
+      }
+
+      const modeLabel = currentMode === 'audio'
+        ? `${audioFormatSelect.value.toUpperCase()} ${audioBitrateSelect.value}k`
+        : (currentMode === 'gif' ? 'GIF' : `${videoQualitySelect.value}p`);
+
+      pushHistory({
+        id: result.id || '',
+        filename,
+        url: finalUrl,
+        size: result.size || 0,
+        modeLabel,
+        engine: result.engine || ''
+      });
+
+      // On desktop browsers, automatically trigger browser save; on iOS Safari, user gesture expired so keep big green button ready
+      if (!/iPhone|iPad|iPod/i.test(navigator.userAgent)) {
+        const autoLink = document.createElement('a');
+        autoLink.href = finalUrl;
+        autoLink.setAttribute('download', filename);
+        document.body.appendChild(autoLink);
+        autoLink.click();
+        autoLink.remove();
+      }
+    }
+
+    // Form submission with live NDJSON progress stream + cancel
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+
+      // Empty input: NEVER show an error! Silently focus (or auto-paste if clipboard has a URL in secure context)
+      if (!urlInput.value.trim()) {
+        urlInput.setAttribute('aria-invalid', 'false');
+        linkError(urlInput, false);
+        if (window.isSecureContext && navigator.clipboard?.readText) {
+          try {
+            const clip = extractCleanUrl(await navigator.clipboard.readText());
+            if (/^https?:\/\/.+/i.test(clip)) {
+              urlInput.value = clip;
+              urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+              if (!autoPasteDownload.checked) return;
+            } else {
+              urlInput.focus();
+              return;
+            }
+          } catch (_) {
+            urlInput.focus();
+            return;
+          }
+        } else {
+          urlInput.focus();
+          return;
+        }
+      }
+
+      if (!form.checkValidity()) {
+        const firstInvalid = form.querySelector(':invalid');
+        if (firstInvalid) firstInvalid.focus();
+        return;
+      }
+
+      const targetUrl = urlInput.value.trim();
+      const customApi = (localStorage.getItem(STORAGE_KEY_API) || '').trim();
+
+      activeAbortController = new AbortController();
+      submitBtn.disabled = true;
+      cancelBtn.style.display = 'inline-flex';
+      downloadActionBtn.style.display = 'none';
+      shareFileBtn.style.display = 'none';
+      statusBox.className = 'status-box active';
+      statusText.textContent = '🔍 正在連線解析媒體串流...';
+      downloadProgress.removeAttribute('value'); // indeterminate state
+      downloadProgress.hidden = false;
+
+      const payload = {
+        url: targetUrl,
+        downloadMode: currentMode,
+        videoQuality: videoQualitySelect.value,
+        audioFormat: audioFormatSelect.value,
+        audioBitrate: audioBitrateSelect.value,
+        youtubeVideoCodec: youtubeVideoCodecSelect.value,
+        container: containerSelect.value,
+        filenameStyle: filenameStyleSelect.value,
+        subtitleLang: subtitleLangSelect.value,
+        cookieSource: cookieSourceSelect.value,
+        engineMode: engineModeSelect.value,
+        disableMetadata: disableMetadata.checked,
+        convertGif: currentMode === 'gif'
+      };
+
+      try {
+        if (customApi) {
+          const response = await fetch(customApi, {
+            method: 'POST',
+            headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+            signal: activeAbortController.signal
+          });
+          const data = await response.json();
+          if (!response.ok || data.status === 'error') {
+            throw new Error(data?.error?.message || data?.error?.code || '外部伺服器無法下載此連結');
+          }
+          showSuccessResult(data, customApi);
+        } else {
+          const response = await apiFetch('/api/cobalt-stream', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+            signal: activeAbortController.signal
+          });
+
+          if (!response.ok || !response.body) {
+            let errMsg = `伺服器錯誤 (HTTP ${response.status})`;
+            try {
+              const errJson = await response.json();
+              errMsg = errJson?.error?.message || errMsg;
+            } catch (_) {}
+            throw new Error(errMsg);
+          }
+
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let buf = '';
+          let gotDone = false;
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+            const lines = buf.split('\n');
+            buf = lines.pop() || '';
+
+            for (const line of lines) {
+              if (!line.trim()) continue;
+              let msg;
+              try { msg = JSON.parse(line); } catch (_) { continue; }
+              if (msg.type === 'stage') {
+                statusText.textContent = msg.message;
+                if (msg.message.includes('FFmpeg')) downloadProgress.removeAttribute('value');
+              } else if (msg.type === 'progress') {
+                downloadProgress.value = msg.percent;
+                const details = [
+                  `⬇️ 下載中 ${msg.percent.toFixed(1)}%`,
+                  msg.speed ? `⚡ ${msg.speed}` : '',
+                  msg.eta ? `剩餘 ${msg.eta}` : ''
+                ].filter(Boolean).join(' • ');
+                statusText.textContent = details;
+              } else if (msg.type === 'done') {
+                gotDone = true;
+                showSuccessResult(msg.result, '');
+              } else if (msg.type === 'error') {
+                throw new Error(msg.message || '下載失敗');
+              }
+            }
+          }
+          if (!gotDone) throw new Error('連線中斷，未收到完成結果');
+        }
+      } catch (err) {
+        downloadProgress.hidden = true;
+        if (err.name === 'AbortError') {
+          statusBox.className = 'status-box active';
+          statusText.textContent = '⏹️ 已取消下載（伺服器背景程序已同步終止）。';
+        } else {
+          statusBox.className = 'status-box active error';
+          statusText.textContent = `❌ ${err.message}`;
+        }
+      } finally {
+        activeAbortController = null;
+        submitBtn.disabled = false;
+        cancelBtn.style.display = 'none';
+      }
+    });
+
+    // Header & Settings Dialog Actions
+    document.getElementById('openFolderBtn').addEventListener('click', async () => {
+      try { await apiFetch('/api/open-folder', { method: 'POST' }); } catch (_) {}
+    });
+
+    document.getElementById('openMobileBtn').addEventListener('click', () => mobileGuideDialog.showModal());
+    document.getElementById('copyLanUrlBtn').addEventListener('click', async () => {
+      const urlText = document.getElementById('lanUrlDisplay').textContent;
+      try {
+        await navigator.clipboard.writeText(urlText);
+        document.getElementById('copyLanUrlBtn').textContent = '已複製！';
+        setTimeout(() => { document.getElementById('copyLanUrlBtn').textContent = '複製'; }, 1500);
+      } catch (_) {}
+    });
+
+    document.getElementById('openSettingsBtn').addEventListener('click', () => {
+      customApiInput.value = localStorage.getItem(STORAGE_KEY_API) || '';
+      settingsDialog.showModal();
+    });
+
+    document.getElementById('saveTokenBtn').addEventListener('click', async () => {
+      const value = document.getElementById('accessTokenInput').value.trim();
+      if (value) localStorage.setItem(STORAGE_KEY_TOKEN, value);
+      else localStorage.removeItem(STORAGE_KEY_TOKEN);
+      document.getElementById('accessTokenInput').value = '';
+      await initServerInfo();
+    });
+
+    document.getElementById('saveApiBtn').addEventListener('click', () => {
+      const val = customApiInput.value.trim();
+      if (val && !customApiInput.checkValidity()) {
+        customApiInput.reportValidity();
+        return;
+      }
+      if (val) localStorage.setItem(STORAGE_KEY_API, val);
+      else localStorage.removeItem(STORAGE_KEY_API);
+      settingsDialog.close();
+      initServerInfo();
+    });
+
+    document.getElementById('resetApiBtn').addEventListener('click', () => {
+      customApiInput.value = '';
+      localStorage.removeItem(STORAGE_KEY_API);
+      settingsDialog.close();
+      initServerInfo();
+    });
+
+    document.getElementById('uploadCookiesBtn').addEventListener('click', async () => {
+      const text = document.getElementById('cookiesTextArea').value;
+      const msgEl = document.getElementById('cookieSaveMsg');
+      try {
+        const res = await apiFetch('/api/cookies', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ cookiesText: text })
+        });
+        const data = await res.json();
+        msgEl.textContent = data.ok ? `✅ ${data.message}` : `❌ ${data.message}`;
+      } catch (err) {
+        msgEl.textContent = `❌ 儲存失敗：${err.message}`;
+      }
+    });
+
+    document.getElementById('clearCookiesBtn').addEventListener('click', async () => {
+      const msgEl = document.getElementById('cookieSaveMsg');
+      try {
+        const res = await apiFetch('/api/cookies', { method: 'DELETE' });
+        const data = await res.json();
+        if (data.ok) document.getElementById('cookiesTextArea').value = '';
+        msgEl.textContent = data.ok ? `✅ ${data.message}` : `❌ ${data.message}`;
+      } catch (err) {
+        msgEl.textContent = `❌ 清除失敗：${err.message}`;
+      }
+    });
+
+    async function initServerInfo() {
+      const savedApi = localStorage.getItem(STORAGE_KEY_API);
+      const openFolderBtn = document.getElementById('openFolderBtn');
+      const isLocalhost = ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
+      let info = null;
+      try {
+        const headers = {};
+        const token = localStorage.getItem(STORAGE_KEY_TOKEN);
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const res = await fetch('/api/info', { headers });
+        if (res.ok) info = await res.json();
+      } catch (_) {}
+
+      let mobileUrl = window.location.origin;
+      if (isLocalhost && info?.lanIps?.length) {
+        mobileUrl = `${window.location.protocol}//${info.lanIps[0].address}${window.location.port ? `:${window.location.port}` : ''}`;
+      }
+      document.getElementById('lanUrlDisplay').textContent = mobileUrl;
+      document.getElementById('shortcutApiUrl').textContent = `${mobileUrl}/api/cobalt`;
+
+      openFolderBtn.style.display = info?.canOpenFolder ? '' : 'none';
+
+      for (const option of cookieSourceSelect.options) {
+        if (['edge', 'chrome', 'firefox'].includes(option.value)) {
+          option.hidden = !info?.canUseBrowserCookies;
+          option.disabled = !info?.canUseBrowserCookies;
+        }
+      }
+      if (cookieSourceSelect.selectedOptions[0]?.disabled) cookieSourceSelect.value = 'none';
+
+      const officialOption = engineModeSelect.querySelector('option[value="cobalt-official"]');
+      if (officialOption) {
+        officialOption.hidden = !info?.engines?.cobaltOfficial;
+        officialOption.disabled = !info?.engines?.cobaltOfficial;
+        if (officialOption.disabled && engineModeSelect.value === 'cobalt-official') engineModeSelect.value = 'auto';
+      }
+
+      const tokenStatus = document.getElementById('tokenStatus');
+      if (info?.authRequired) {
+        tokenStatus.textContent = info.authorized
+          ? '✅ 已通過存取密碼驗證。'
+          : '❌ 此伺服器已啟用密碼保護，請輸入 ACCESS_TOKEN。';
+      } else if (info) {
+        tokenStatus.textContent = '目前未設定密碼（若要對外網公開，請在 docker-compose.yml 設定 ACCESS_TOKEN）。';
+      }
+
+      if (savedApi) {
+        engineBadge.textContent = '🟢 自訂 API';
+      } else if (!info) {
+        engineBadge.textContent = '🔴 離線';
+      } else if (info.authRequired && !info.authorized) {
+        engineBadge.textContent = '🔒 需密碼';
+      } else {
+        engineBadge.textContent = info.engines?.cobaltOfficial ? '🟢 雙引擎就緒' : '🟢 萬用引擎就緒';
+      }
+    }
+
+    function checkSharedUrl() {
+      const params = new URLSearchParams(window.location.search);
+      const sharedUrl = params.get('url') || params.get('text') || '';
+      if (sharedUrl) {
+        const cleaned = extractCleanUrl(sharedUrl);
+        window.history.replaceState({}, '', '/');
+        if (/^https?:\/\/.+/i.test(cleaned)) {
+          urlInput.value = cleaned;
+          updateInlineButton();
+          triggerPreview(cleaned);
+          statusBox.className = 'status-box active';
+          downloadProgress.hidden = true;
+          statusText.textContent = '📥 已帶入分享的網址，確認畫質後請按「>> 下載」。';
+        }
+      }
+    }
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
+
+    loadPrefs();
+    updateInlineButton();
+    renderHistory();
+    initServerInfo();
+    checkSharedUrl();
+  </script>
+</body>
+</html>

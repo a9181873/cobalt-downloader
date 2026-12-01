@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
+const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const test = require('node:test');
@@ -319,7 +320,7 @@ test('successful response shape stays unchanged when saving is omitted', async (
 });
 
 test('save_to_dir still saves a fixture response without changing request options', async (t) => {
-  const scratchDir = process.env.TMPDIR || '/opt/data/cache/scratch';
+  const scratchDir = process.env.TMPDIR || os.tmpdir();
   fs.mkdirSync(scratchDir, { recursive: true });
   const saveDir = fs.mkdtempSync(path.join(scratchDir, 'cobalt-mcp-save-'));
   t.after(() => fs.rmSync(saveDir, { recursive: true, force: true }));

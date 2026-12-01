@@ -1069,9 +1069,12 @@
     </div>
 
     <div class="dialog-section">
-      <strong>🍪 伺服器 cookies.txt 憑證（獨立加密資料夾保存）</strong>
-      <p style="margin: 5px 0 8px; font-size: 0.82rem; color: var(--text-muted);">
-        在 Synology NAS 上貼入 Netscape 格式 <code>cookies.txt</code>，手機下載 IG / X / YouTube 限制內容即可直接通行（獨立存放於 <code>data/</code>，不與下載共享資料夾混放）：
+      <strong>🍪 解鎖年齡限制 (18+) 與私人貼文（cookies.txt）</strong>
+      <p style="margin: 5px 0 8px; font-size: 0.82rem; color: var(--text-muted); line-height: 1.55;">
+        公開的 X (含 18+)、IG、Threads 免登入即可直接下載；若遇到 <strong>IG / Threads 年齡限制 (18+)、私人追蹤帳號或 YouTube 會員片</strong>，只要匯出一次即可讓手機、電腦與 Hermes 全自動通行：<br>
+        ① 電腦 Chrome / Edge 安裝擴充功能 <code>Get cookies.txt LOCALLY</code><br>
+        ② 先在瀏覽器登入 IG / Threads / X，點擴充功能選 <strong>Export / Copy</strong><br>
+        ③ 貼入下方並按「💾 儲存 cookies.txt」（加密隔離於 <code>data/</code>）
       </p>
       <textarea
         id="cookiesTextArea"
@@ -1642,13 +1645,17 @@
         .replace(/\bBearer\s+[^\s,;]+/gi, 'Bearer [redacted]')
         .replace(/\b(?:authorization|cookie|set-cookie)\s*[:=]\s*[^,]*/gi, '[redacted header]')
         .replace(/[\x00-\x1f\x7f]+/g, ' ').slice(0, 240);
-      const parts = [clean(detail.message || detail.code || fallback)];
+      const mainMsg = clean(detail.message || detail.code || fallback);
+      const attemptParts = [];
       if (Array.isArray(detail.attempts)) {
         for (const attempt of detail.attempts.slice(0, 2)) {
           if (!attempt || !['yt-dlp', 'cobalt-official'].includes(attempt.engine)) continue;
-          parts.push(`${attempt.engine}: ${clean(attempt.message || attempt.code || '失敗')}`);
+          attemptParts.push(`${attempt.engine}: ${clean(attempt.message || attempt.code || '失敗')}`);
         }
       }
+      const parts = attemptParts.length && attemptParts[0].endsWith(`: ${mainMsg}`)
+        ? [...attemptParts]
+        : [mainMsg, ...attemptParts];
       if (/^[A-Za-z0-9_-]{1,64}$/.test(detail.request_id || '')) parts.push(`request_id: ${detail.request_id}`);
       return parts.join(' | ');
     }

@@ -57,16 +57,23 @@ class ThreadsIE(InstagramBaseIE):
     _VALID_URL = r'''(?x)
         https?://(?:www\.)?threads\.(?:com|net)/
         (?:
-            @(?P<user>[^/?#]+)/post/(?P<code>[\w-]+)
+            @?(?!share/)(?P<user>[^/?#]+)/post/(?P<code>[\w-]+)
             |post/(?P<pcode>[\w-]+)
             |t/(?P<tcode>[\w-]+)
             |share/(?P<share>[\w-]+)
         )'''
     _BASE_URL = 'https://www.threads.com/'
-    _COOKIE_DOMAINS = ('threads.com', '.threads.com', 'www.threads.com', 'threads.net', '.threads.net')
+    _COOKIE_DOMAINS = (
+        'threads.com', '.threads.com', 'www.threads.com',
+        'threads.net', '.threads.net',
+        'instagram.com', '.instagram.com', 'www.instagram.com',
+    )
 
     def _query_graphql(self, shortcode, referer_url):
-        post_pk = str(decode_base_n(shortcode, table=_ENCODING_CHARS))
+        post_pk = str(decode_base_n(shortcode[:11], table=_ENCODING_CHARS))
+        cookies = self._get_cookies('https://www.threads.com') or self._get_cookies('https://www.instagram.com')
+        is_logged_in = bool(cookies.get('sessionid'))
+        csrf_token = cookies.get('csrftoken').value if cookies.get('csrftoken') else '1'
         variables = {
             'postID': post_pk,
             **{
@@ -74,6 +81,8 @@ class ThreadsIE(InstagramBaseIE):
                 for provider in _GRAPHQL_BOOL_PROVIDERS
             },
         }
+        if is_logged_in:
+            variables['__relay_internal__pv__BarcelonaIsLoggedInrelayprovider'] = True
         data = self._download_json(
             'https://www.threads.com/api/graphql',
             shortcode,
@@ -97,6 +106,7 @@ class ThreadsIE(InstagramBaseIE):
                 'Sec-Fetch-Site': 'same-origin',
                 'User-Agent': _WEB_UA,
                 'X-ASBD-ID': '129477',
+                'X-CSRFToken': csrf_token,
                 'X-FB-Friendly-Name': _GRAPHQL_FRIENDLY_NAME,
                 'X-FB-LSD': '1',
                 'X-IG-App-ID': '238260118697367',
@@ -237,7 +247,7 @@ class ThreadsIE(InstagramBaseIE):
 
         if not post:
             raise ExtractorError(
-                '無法取得此 Threads 貼文（可能為私人貼文、短網址受限，請改複製 @帳號/post/... 連結或在設定中加入 cookies.txt）',
+                '無法取得此 Threads 貼文：可能設有「年齡限制 (18+)」或為「私人帳號」，請點右上角 ⚙️ 設定貼入 cookies.txt 即可解鎖！',
                 expected=True,
             )
 

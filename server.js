@@ -402,9 +402,56 @@ function baseYtDlpArgs() {
 }
 
 // ---------------------------------------------------------------------------
-// Native Threads GraphQL helper (instant preview + photo & carousel support)
+// Netscape cookies.txt reader + Native Meta (Threads & Instagram) helpers
 // ---------------------------------------------------------------------------
-const THREADS_URL_RE = /^https?:\/\/(?:www\.)?threads\.(?:com|net)\/(?:@[^/?#]+\/post\/|post\/|t\/)([\w-]+)/i;
+function readCookiesForDomains(domains) {
+  const file = activeCookiesFile();
+  if (!file) return { cookieHeader: '', map: {}, hasSession: false };
+  let raw = '';
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (_) {
+    return { cookieHeader: '', map: {}, hasSession: false };
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  const normalizedTargets = domains.map((d) => d.toLowerCase().replace(/^\.+/, ''));
+  const byDomainRank = new Map();
+
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const line = trimmed.startsWith('#HttpOnly_') ? trimmed.slice('#HttpOnly_'.length) : trimmed;
+    if (line.startsWith('#')) continue;
+    const parts = line.split('\t');
+    if (parts.length < 7) continue;
+    const domain = parts[0].toLowerCase().replace(/^\.+/, '');
+    const rank = normalizedTargets.findIndex((t) => domain === t || domain.endsWith(`.${t}`));
+    if (rank === -1) continue;
+    const exp = Number(parts[4]);
+    if (Number.isFinite(exp) && exp > 0 && exp < nowSec) continue;
+    const name = parts[5].trim();
+    const value = parts.slice(6).join('\t').trim();
+    if (!name || /[\r\n;\x00-\x1f]/.test(name) || /[\r\n\x00-\x1f]/.test(value)) continue;
+    const existing = byDomainRank.get(name);
+    if (!existing || rank < existing.rank) {
+      byDomainRank.set(name, { rank, value });
+    }
+  }
+
+  const map = {};
+  const pairs = [];
+  for (const [name, { value }] of byDomainRank.entries()) {
+    map[name] = value;
+    pairs.push(`${name}=${value}`);
+  }
+  return {
+    cookieHeader: pairs.join('; '),
+    map,
+    hasSession: Boolean(map.sessionid)
+  };
+}
+
+const THREADS_URL_RE = /^https?:\/\/(?:www\.)?threads\.(?:com|net)\/(?:@?(?!share\/)[^/?#]+\/post\/|post\/|t\/)([\w-]+)/i;
 const THREADS_ANY_RE = /^https?:\/\/(?:www\.)?threads\.(?:com|net)\//i;
 const THREADS_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 const THREADS_PROVIDERS = [
@@ -419,7 +466,8 @@ const THREADS_PROVIDERS = [
 
 function threadsShortcodeToPk(code) {
   let id = 0n;
-  for (const ch of code) {
+  // Meta private post shortcodes append 28 signature chars after the 11-char base64 PK
+  for (const ch of String(code || '').slice(0, 11)) {
     const idx = THREADS_CHARS.indexOf(ch);
     if (idx === -1) break;
     id = id * 64n + BigInt(idx);
@@ -427,45 +475,93 @@ function threadsShortcodeToPk(code) {
   return id.toString();
 }
 
+function findMetaPostInHtml(html, expectedShortcode) {
+  if (typeof html !== 'string' || !html) return null;
+  const codePrefix = String(expectedShortcode || '').slice(0, 11);
+  const candidates = [];
+  const re = /<script[^>]+type=["']application\/json["'][^>]*data-sjs[^>]*>([\s\S]+?)<\/script>/gi;
+  let match;
+  while ((match = re.exec(html)) !== null) {
+    let blob;
+    try {
+      blob = JSON.parse(match[1]);
+    } catch (_) {
+      continue;
+    }
+    const stack = [blob];
+    while (stack.length) {
+      const cur = stack.pop();
+      if (!cur || typeof cur !== 'object') continue;
+      if (Array.isArray(cur)) {
+        for (let i = 0; i < cur.length; i += 1) stack.push(cur[i]);
+        continue;
+      }
+      if (cur.if_not_gated_logged_out && typeof cur.if_not_gated_logged_out === 'object') {
+        candidates.push(cur.if_not_gated_logged_out);
+      }
+      if (
+        (typeof cur.code === 'string' || typeof cur.shortcode === 'string') &&
+        (cur.video_versions || cur.carousel_media || cur.image_versions2 || cur.video_url || cur.display_url)
+      ) {
+        candidates.push(cur);
+      }
+      for (const val of Object.values(cur)) {
+        if (val && typeof val === 'object') stack.push(val);
+      }
+    }
+  }
+  if (!candidates.length) return null;
+  if (codePrefix) {
+    const exact = candidates.find((c) => String(c.code || c.shortcode || '').startsWith(codePrefix));
+    if (exact) return exact;
+  }
+  return candidates[0];
+}
+
 async function queryThreadsPost(url) {
+  const auth = readCookiesForDomains(['threads.com', 'threads.net', 'instagram.com']);
   let targetUrl = url;
   let m = targetUrl.match(THREADS_URL_RE);
   // Resolve /share/XXXX mobile shortlinks via redirect Location header
   if (!m && /^https?:\/\/(?:www\.)?threads\.(?:com|net)\/share\//i.test(targetUrl)) {
     try {
+      const headers = {
+        'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Sec-Fetch-Dest': 'document',
+        'Sec-Fetch-Mode': 'navigate',
+        'Sec-Fetch-Site': 'none'
+      };
+      if (auth.cookieHeader) headers.Cookie = auth.cookieHeader;
       const r = await fetch(targetUrl, {
         redirect: 'manual',
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1',
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Sec-Fetch-Dest': 'document',
-          'Sec-Fetch-Mode': 'navigate',
-          'Sec-Fetch-Site': 'none'
-        },
+        headers,
         signal: AbortSignal.timeout(8000)
       });
       const loc = r.headers.get('location');
       if (loc) {
-        targetUrl = new URL(loc, 'https://www.threads.com').href;
+        targetUrl = await validateMediaUrl(new URL(loc, 'https://www.threads.com').href);
         m = targetUrl.match(THREADS_URL_RE);
       }
     } catch (_) {}
   }
-  if (!m) return null;
+  if (!m) return { post: null, shortcode: '', hasAuth: auth.hasSession };
   const shortcode = m[1];
   const vars = { postID: threadsShortcodeToPk(shortcode) };
   for (const p of THREADS_PROVIDERS) vars[`__relay_internal__pv__${p}relayprovider`] = false;
+  if (auth.hasSession) {
+    vars.__relay_internal__pv__BarcelonaIsLoggedInrelayprovider = true;
+  }
 
-  const resp = await fetch('https://www.threads.com/api/graphql', {
-    method: 'POST',
-    headers: {
+  try {
+    const gqlHeaders = {
       'Accept': '*/*',
       'Accept-Language': 'en-US,en;q=0.9',
       'Cache-Control': 'no-cache',
       'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
       'Origin': 'https://www.threads.com',
       'Pragma': 'no-cache',
-      'Referer': url,
+      'Referer': targetUrl,
       'Sec-Fetch-Dest': 'empty',
       'Sec-Fetch-Mode': 'cors',
       'Sec-Fetch-Site': 'same-origin',
@@ -475,57 +571,132 @@ async function queryThreadsPost(url) {
       'X-FB-LSD': '1',
       'X-IG-App-ID': '238260118697367',
       'X-Requested-With': 'XMLHttpRequest'
-    },
-    body: new URLSearchParams({
-      lsd: '1',
-      variables: JSON.stringify(vars),
-      doc_id: '26742885138663415'
-    }),
-    signal: AbortSignal.timeout(15000)
-  });
-  if (!resp.ok) return null;
-  const data = await resp.json();
-  return data?.data?.media || null;
+    };
+    if (auth.cookieHeader) gqlHeaders.Cookie = auth.cookieHeader;
+    if (auth.map.csrftoken) gqlHeaders['X-CSRFToken'] = auth.map.csrftoken;
+
+    const resp = await fetch('https://www.threads.com/api/graphql', {
+      method: 'POST',
+      headers: gqlHeaders,
+      body: new URL(
+        `http://localhost/?lsd=1&variables=${encodeURIComponent(JSON.stringify(vars))}&doc_id=26742885138663415`
+      ).searchParams.toString(),
+      signal: AbortSignal.timeout(15000)
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data?.data?.media) {
+        return { post: data.data.media, shortcode, hasAuth: auth.hasSession };
+      }
+    }
+  } catch (_) {}
+
+  // Fallback: SSR HTML data-sjs extraction (supports private 39-char URLs with cookies & doc_id rotations)
+  try {
+    const pageHeaders = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36',
+      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9',
+      'Sec-Fetch-Dest': 'document',
+      'Sec-Fetch-Mode': 'navigate',
+      'Sec-Fetch-Site': 'none'
+    };
+    if (auth.cookieHeader) pageHeaders.Cookie = auth.cookieHeader;
+    const pageResp = await fetch(targetUrl, {
+      headers: pageHeaders,
+      signal: AbortSignal.timeout(12000)
+    });
+    if (pageResp.ok) {
+      const html = await pageResp.text();
+      const sjsPost = findMetaPostInHtml(html, shortcode);
+      if (sjsPost) return { post: sjsPost, shortcode, hasAuth: auth.hasSession };
+    }
+  } catch (_) {}
+
+  return { post: null, shortcode, hasAuth: auth.hasSession };
 }
 
-function extractThreadsMediaNodes(post) {
+function extractThreadsMediaNodes(post, videoQuality = 'max') {
   let root = post;
-  if (!root.video_versions && !root.carousel_media && !root.image_versions2?.candidates?.length) {
+  if (!root.video_versions && !root.carousel_media && !root.image_versions2?.candidates?.length && !root.video_url && !root.display_url) {
     root =
       post?.text_post_app_info?.linked_inline_media ||
       post?.text_post_app_info?.share_info?.quoted_post ||
       post?.text_post_app_info?.share_info?.reposted_post ||
       post;
   }
-  const items = Array.isArray(root.carousel_media) && root.carousel_media.length > 0 ? root.carousel_media : [root];
+  const sidecarNodes = Array.isArray(root.edge_sidecar_to_children?.edges)
+    ? root.edge_sidecar_to_children.edges.map((e) => e?.node).filter(Boolean)
+    : [];
+  const items = Array.isArray(root.carousel_media) && root.carousel_media.length > 0
+    ? root.carousel_media
+    : (sidecarNodes.length > 0 ? sidecarNodes : [root]);
   const out = [];
+  const cap = videoQuality === 'max' ? 0 : (Number(videoQuality) || 1080);
+
   for (const item of items) {
-    const videos = (item.video_versions || []).filter((v) => v?.url);
+    const videos = (item.video_versions || [])
+      .filter((v) => v?.url)
+      .sort((a, b) => {
+        const areaDiff = ((b.width || 0) * (b.height || 0)) - ((a.width || 0) * (a.height || 0));
+        if (areaDiff !== 0) return areaDiff;
+        if (a.type === 101 && b.type !== 101) return -1;
+        if (b.type === 101 && a.type !== 101) return 1;
+        return 0;
+      });
     const images = (item.image_versions2?.candidates || [])
       .filter((img) => img?.url)
       .sort((a, b) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0));
+
     if (videos.length > 0) {
-      const bestVid = videos.find((v) => v.type === 101) || videos[0];
-      out.push({ type: 'video', url: bestVid.url, ext: '.mp4', thumb: images[0]?.url || '' });
+      let chosen = videos[0];
+      if (cap > 0) {
+        const within = videos.filter((v) => v.width && v.height && Math.min(v.width, v.height) <= cap);
+        if (within.length) chosen = within[0];
+      }
+      out.push({
+        type: 'video',
+        url: chosen.url,
+        ext: '.mp4',
+        thumb: images[0]?.url || item.display_url || '',
+        duration: Number(item.video_duration) || 0
+      });
+    } else if (item.is_video && item.video_url) {
+      out.push({
+        type: 'video',
+        url: item.video_url,
+        ext: '.mp4',
+        thumb: item.display_url || images[0]?.url || '',
+        duration: Number(item.video_duration) || 0
+      });
     } else if (images.length > 0) {
-      out.push({ type: 'photo', url: images[0].url, ext: '.jpg', thumb: images[0].url });
+      out.push({ type: 'photo', url: images[0].url, ext: '.jpg', thumb: images[0].url, duration: 0 });
+    } else if (item.display_url) {
+      out.push({ type: 'photo', url: item.display_url, ext: '.jpg', thumb: item.display_url, duration: 0 });
     }
   }
   return out;
 }
 
-async function saveRemoteMediaToTunnel(mediaUrl, cleanFilename, req, { onEvent, signal } = {}) {
+async function saveRemoteMediaToTunnel(mediaUrl, cleanFilename, req, {
+  onEvent,
+  signal,
+  referer = 'https://www.threads.com/',
+  sourceName = 'Threads',
+  errorCode = 'error.api.threads.cdn'
+} = {}) {
+  const safeMediaUrl = await validateMediaUrl(mediaUrl);
   const id = crypto.randomBytes(16).toString('hex');
   const safeName = cleanFilename.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').slice(0, 120);
   const filePath = path.join(DOWNLOAD_DIR, `${id}_${safeName}`);
-  const resp = await fetch(mediaUrl, {
+  const resp = await fetch(safeMediaUrl, {
     headers: {
-      'Referer': 'https://www.threads.com/',
+      'Referer': referer,
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36'
     },
     signal
   });
-  if (!resp.ok || !resp.body) throw new HttpError(400, 'error.api.threads.cdn', '無法從 Threads CDN 取得媒體檔案');
+  if (!resp.ok || !resp.body) throw new HttpError(400, errorCode, `無法從 ${sourceName} CDN 取得媒體檔案`);
 
   const total = Number(resp.headers.get('content-length') || 0);
   let downloaded = 0;
@@ -590,20 +761,36 @@ async function tryThreadsCarouselOrPhoto(url, bodyOrMode, req, { onEvent, signal
   if (!THREADS_ANY_RE.test(url)) return null;
   const body = typeof bodyOrMode === 'object' && bodyOrMode ? bodyOrMode : { downloadMode: bodyOrMode || 'auto' };
   const downloadMode = pick(body.downloadMode, ENUMS.downloadMode, 'auto');
+  const videoQuality = pick(body.videoQuality, ENUMS.videoQuality, '1080');
 
-  let post;
+  let post = null;
+  let shortcode = '';
+  let hasAuth = false;
   try {
     if (onEvent) onEvent({ type: 'stage', message: '🔍 正在解析 Threads 貼文媒體...' });
-    post = await queryThreadsPost(url);
+    const res = await queryThreadsPost(url);
+    post = res?.post || null;
+    shortcode = res?.shortcode || '';
+    hasAuth = Boolean(res?.hasAuth);
   } catch (_) {
     return null;
   }
-  if (!post) return null;
-  const mediaList = extractThreadsMediaNodes(post);
+  if (!post) {
+    const usingBrowserCookies = IS_WIN && isOwner(req) && BROWSERS.has(String(body.cookieSource || ''));
+    if (shortcode.length > 20 && !hasAuth && !usingBrowserCookies) {
+      throw new HttpError(
+        400,
+        'error.api.threads.auth_required',
+        '此 Threads 貼文為「私人帳號」或設有「年齡限制 (18+)」，請點右上角 ⚙️ 設定貼入 cookies.txt 即可解鎖下載！'
+      );
+    }
+    return null;
+  }
+  const mediaList = extractThreadsMediaNodes(post, videoQuality);
   if (!mediaList.length) return null;
 
   const username = post.user?.username || 'threads';
-  const code = post.code || 'post';
+  const code = post.code || shortcode || 'post';
   const captionSlug = String(post.caption?.text || '')
     .replace(/\s+/g, ' ')
     .trim()
@@ -703,6 +890,752 @@ async function tryThreadsCarouselOrPhoto(url, bodyOrMode, req, { onEvent, signal
   };
 }
 
+// ---------------------------------------------------------------------------
+// Native Instagram helper (Reels, Posts, 10-item Carousels, /share/ links, 18+ & Private via cookies.txt)
+// ---------------------------------------------------------------------------
+const INSTAGRAM_POST_RE = /^https?:\/\/(?:www\.)?(?:instagram\.com|ddinstagram\.com|kkinstagram\.com|eeinstagram\.com|vxinstagram\.com|instafix\.net)(?:\/(?!share\/)[^/?#]+)?\/(?:p|tv|reels?)\/([\w-]+)/i;
+const INSTAGRAM_ANY_RE = /^https?:\/\/(?:www\.)?(?:instagram\.com|ddinstagram\.com|kkinstagram\.com|eeinstagram\.com|vxinstagram\.com|instafix\.net)\//i;
+const INSTAGRAM_SHARE_RE = /^https?:\/\/(?:www\.)?instagram\.com\/share\//i;
+
+function normalizeSocialUrlForFallback(rawUrl) {
+  const afterTwitter = normalizeTwitterUrlForFallback(rawUrl);
+  try {
+    const parsed = new URL(afterTwitter);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (['ddinstagram.com', 'kkinstagram.com', 'eeinstagram.com', 'vxinstagram.com', 'instafix.net'].includes(host)) {
+      parsed.hostname = 'www.instagram.com';
+      return parsed.href;
+    }
+  } catch (_) {}
+  return afterTwitter;
+}
+
+async function queryInstagramPost(rawUrl, { signal } = {}) {
+  const auth = readCookiesForDomains(['instagram.com', 'threads.com']);
+  let targetUrl = normalizeSocialUrlForFallback(rawUrl);
+  let m = targetUrl.match(INSTAGRAM_POST_RE);
+
+  // Resolve mobile /share/... shortlinks via manual redirect
+  if (!m && INSTAGRAM_SHARE_RE.test(targetUrl)) {
+    try {
+      const shareHeaders = {
+        'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+      };
+      if (auth.cookieHeader) shareHeaders.Cookie = auth.cookieHeader;
+      const r = await fetch(targetUrl, {
+        redirect: 'manual',
+        headers: shareHeaders,
+        signal: signal || AbortSignal.timeout(8000)
+      });
+      const loc = r.headers.get('location');
+      if (loc) {
+        targetUrl = await validateMediaUrl(new URL(loc, 'https://www.instagram.com').href);
+        m = targetUrl.match(INSTAGRAM_POST_RE);
+      }
+    } catch (err) {
+      if (signal?.aborted) throw new HttpError(499, 'error.api.cancelled', '已取消下載');
+    }
+  }
+
+  if (!m) return { post: null, shortcode: '', restricted: false, hasAuth: auth.hasSession };
+  const shortcode = m[1];
+  const mediaId = threadsShortcodeToPk(shortcode);
+  const webUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36';
+
+  // Layer 1: Authenticated Instagram v1 media info API (unlocks 18+ age-gated, private followed posts & carousels)
+  if (auth.hasSession) {
+    try {
+      const v1Headers = {
+        'Accept': '*/*',
+        'Origin': 'https://www.instagram.com',
+        'Referer': `https://www.instagram.com/p/${shortcode}/`,
+        'User-Agent': webUa,
+        'Cookie': auth.cookieHeader,
+        'X-ASBD-ID': '129477',
+        'X-IG-App-ID': '936619743392459',
+        'X-Requested-With': 'XMLHttpRequest'
+      };
+      if (auth.map.csrftoken) v1Headers['X-CSRFToken'] = auth.map.csrftoken;
+      const v1Resp = await fetch(`https://www.instagram.com/api/v1/media/${mediaId}/info/`, {
+        headers: v1Headers,
+        signal: signal || AbortSignal.timeout(12000)
+      });
+      if (v1Resp.ok) {
+        const v1Data = await v1Resp.json();
+        if (Array.isArray(v1Data?.items) && v1Data.items[0]) {
+          return { post: v1Data.items[0], shortcode, restricted: false, hasAuth: true };
+        }
+      }
+    } catch (err) {
+      if (signal?.aborted) throw new HttpError(499, 'error.api.cancelled', '已取消下載');
+    }
+  }
+
+  // Layer 2: Unauthenticated PolarisLoggedOutDesktopWWWPostRootContentQuery (works without login or curl-cffi!)
+  let restricted = false;
+  try {
+    const rulingResp = await fetch(
+      `https://www.instagram.com/api/v1/web/get_ruling_for_content/?content_type=MEDIA&target_id=${mediaId}`,
+      {
+        headers: {
+          'User-Agent': webUa,
+          'X-ASBD-ID': '129477',
+          'X-IG-App-ID': '936619743392459',
+          'X-Requested-With': 'XMLHttpRequest'
+        },
+        signal: signal || AbortSignal.timeout(8000)
+      }
+    );
+    const setCookies = typeof rulingResp.headers.getSetCookie === 'function' ? rulingResp.headers.getSetCookie() : [];
+    const cookiePairs = setCookies.map((c) => c.split(';')[0]).filter(Boolean);
+    const csrf = cookiePairs.find((c) => c.startsWith('csrftoken='))?.split('=')[1] || auth.map.csrftoken || '1';
+    const rulingJson = await rulingResp.json().catch(() => ({}));
+    const rulingText = `${rulingJson?.title || ''} ${rulingJson?.description || ''}`;
+    if (/restricted video|18 years old|age/i.test(rulingText)) {
+      restricted = true;
+    }
+
+    const gqlHeaders = {
+      'Accept': '*/*',
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'Origin': 'https://www.instagram.com',
+      'Referer': `https://www.instagram.com/p/${shortcode}/`,
+      'Sec-Fetch-Dest': 'empty',
+      'Sec-Fetch-Mode': 'cors',
+      'Sec-Fetch-Site': 'same-origin',
+      'User-Agent': webUa,
+      'X-ASBD-ID': '129477',
+      'X-CSRFToken': csrf,
+      'X-FB-Friendly-Name': 'PolarisLoggedOutDesktopWWWPostRootContentQuery',
+      'X-FB-LSD': '1',
+      'X-IG-App-ID': '936619743392459',
+      'X-Requested-With': 'XMLHttpRequest'
+    };
+    const combinedCookies = [auth.cookieHeader, cookiePairs.join('; ')].filter(Boolean).join('; ');
+    if (combinedCookies) gqlHeaders.Cookie = combinedCookies;
+
+    const gqlBody = new URL(
+      `http://localhost/?lsd=1&fb_api_caller_class=RelayModern&fb_api_req_friendly_name=PolarisLoggedOutDesktopWWWPostRootContentQuery&server_timestamps=true&variables=${encodeURIComponent(JSON.stringify({ media_id: mediaId }))}&doc_id=27130156389949648`
+    ).searchParams.toString();
+
+    const gqlResp = await fetch('https://www.instagram.com/api/graphql', {
+      method: 'POST',
+      headers: gqlHeaders,
+      body: gqlBody,
+      signal: signal || AbortSignal.timeout(12000)
+    });
+    if (gqlResp.ok) {
+      const gqlData = await gqlResp.json();
+      const prod = gqlData?.data?.xig_polaris_media?.if_not_gated_logged_out;
+      if (prod) {
+        return { post: prod, shortcode, restricted: false, hasAuth: auth.hasSession };
+      }
+      if (gqlData?.data?.xig_polaris_media && !prod) {
+        restricted = true;
+      }
+    }
+  } catch (err) {
+    if (signal?.aborted) throw new HttpError(499, 'error.api.cancelled', '已取消下載');
+  }
+
+  // Layer 3: SSR HTML data-sjs fallback
+  try {
+    const pageHeaders = {
+      'User-Agent': webUa,
+      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Sec-Fetch-Dest': 'document',
+      'Sec-Fetch-Mode': 'navigate',
+      'Sec-Fetch-Site': 'none'
+    };
+    if (auth.cookieHeader) pageHeaders.Cookie = auth.cookieHeader;
+    const pageResp = await fetch(`https://www.instagram.com/p/${shortcode}/`, {
+      headers: pageHeaders,
+      signal: signal || AbortSignal.timeout(10000)
+    });
+    if (pageResp.ok) {
+      const html = await pageResp.text();
+      const sjsPost = findMetaPostInHtml(html, shortcode);
+      if (sjsPost) return { post: sjsPost, shortcode, restricted: false, hasAuth: auth.hasSession };
+    }
+  } catch (err) {
+    if (signal?.aborted) throw new HttpError(499, 'error.api.cancelled', '已取消下載');
+  }
+
+  return { post: null, shortcode, restricted, hasAuth: auth.hasSession };
+}
+
+async function tryInstagramMedia(url, bodyOrMode, req, { onEvent, signal } = {}) {
+  if (!INSTAGRAM_ANY_RE.test(url)) return null;
+  const body = typeof bodyOrMode === 'object' && bodyOrMode ? bodyOrMode : { downloadMode: bodyOrMode || 'auto' };
+  const downloadMode = pick(body.downloadMode, ENUMS.downloadMode, 'auto');
+  const videoQuality = pick(body.videoQuality, ENUMS.videoQuality, '1080');
+
+  if (onEvent) onEvent({ type: 'stage', message: '🔍 正在解析 Instagram 貼文與高畫質媒體...' });
+  const { post, shortcode, restricted, hasAuth } = await queryInstagramPost(url, { signal });
+
+  if (!post) {
+    const usingBrowserCookies = IS_WIN && isOwner(req) && BROWSERS.has(String(body.cookieSource || ''));
+    if ((restricted || shortcode.length > 28) && !hasAuth && !usingBrowserCookies) {
+      throw new HttpError(
+        400,
+        'error.api.instagram.auth_required',
+        '此 IG 貼文設有「年齡限制 (18+)」或為「私人帳號」，請點右上角 ⚙️ 設定貼入 cookies.txt 即可解鎖下載！'
+      );
+    }
+    return null;
+  }
+
+  const mediaList = extractThreadsMediaNodes(post, videoQuality);
+  if (!mediaList.length) return null;
+
+  const username = post.user?.username || post.owner?.username || 'instagram';
+  const code = post.code || post.shortcode || shortcode || 'post';
+  const rawCaption = post.caption?.text || post.edge_media_to_caption?.edges?.[0]?.node?.text || '';
+  const captionSlug = String(rawCaption)
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
+    .slice(0, 45);
+  const baseTitle = captionSlug ? `${captionSlug} (@${username})` : `ig_${username}_${code}`;
+
+  if (mediaList.length > 1 && downloadMode === 'auto') {
+    if (onEvent) onEvent({ type: 'stage', message: `📥 正在下載 IG 多圖/影片輪播 (共 ${mediaList.length} 項)...` });
+    const picker = [];
+    for (let i = 0; i < mediaList.length; i += 1) {
+      const item = mediaList[i];
+      if (onEvent) {
+        onEvent({ type: 'progress', percent: Math.round(((i + 1) / mediaList.length) * 100), speed: `項目 ${i + 1}/${mediaList.length}`, eta: '' });
+      }
+      const saved = await saveRemoteMediaToTunnel(
+        item.url,
+        `ig_${username}_${code}_${i + 1}${item.ext}`,
+        req,
+        { signal, referer: 'https://www.instagram.com/', sourceName: 'Instagram', errorCode: 'error.api.instagram.cdn' }
+      );
+      picker.push({
+        type: item.type === 'video' ? '影片' : '圖片',
+        id: saved.id,
+        filename: saved.filename,
+        size: saved.size,
+        url: saved.url,
+        thumb: item.thumb
+      });
+    }
+    return { status: 'picker', picker, engine: 'ig-native' };
+  }
+
+  const targetMedia = downloadMode === 'audio' || downloadMode === 'gif' || downloadMode === 'mute'
+    ? mediaList.find((m) => m.type === 'video')
+    : mediaList[0];
+
+  if (!targetMedia) {
+    throw new HttpError(400, 'error.api.instagram.no_video', '此 IG 貼文只有圖片，無法轉為音訊或影片');
+  }
+
+  if (onEvent) onEvent({ type: 'stage', message: `⬇️ 正在從 Instagram 高速下載${targetMedia.type === 'video' ? '高畫質影片' : '高畫質原圖'}...` });
+  const saved = await saveRemoteMediaToTunnel(
+    targetMedia.url,
+    `${baseTitle}${targetMedia.ext}`,
+    req,
+    { onEvent, signal, referer: 'https://www.instagram.com/', sourceName: 'Instagram', errorCode: 'error.api.instagram.cdn' }
+  );
+
+  if (targetMedia.type === 'video' && (downloadMode === 'audio' || downloadMode === 'mute' || downloadMode === 'gif')) {
+    if (onEvent) onEvent({ type: 'stage', message: '🎬 正在使用 FFmpeg 轉換格式...' });
+    let outExt = '.mp4';
+    let ffArgs = [];
+    if (downloadMode === 'audio') {
+      const af = pick(body.audioFormat, ENUMS.audioFormat, 'mp3');
+      const ab = pick(body.audioBitrate, ENUMS.audioBitrate, '320');
+      const mapExt = { mp3: '.mp3', best: '.m4a', wav: '.wav', ogg: '.ogg', opus: '.opus' };
+      const mapCodec = {
+        mp3: ['-vn', '-c:a', 'libmp3lame', '-b:a', `${ab}k`],
+        best: ['-vn', '-c:a', 'aac', '-b:a', `${ab}k`],
+        wav: ['-vn', '-c:a', 'pcm_s16le'],
+        ogg: ['-vn', '-c:a', 'libvorbis', '-b:a', `${ab}k`],
+        opus: ['-vn', '-c:a', 'libopus', '-b:a', `${ab}k`]
+      };
+      outExt = mapExt[af];
+      ffArgs = mapCodec[af];
+    } else if (downloadMode === 'mute') {
+      outExt = '.mp4';
+      ffArgs = ['-an', '-c:v', 'copy', '-movflags', '+faststart'];
+    } else if (downloadMode === 'gif') {
+      outExt = '.gif';
+      ffArgs = ['-vf', 'fps=15,scale=480:-1:flags=lanczos'];
+    }
+
+    const newFilename = `${baseTitle}${outExt}`;
+    const newFilePath = path.join(DOWNLOAD_DIR, `${saved.id}_${newFilename}`);
+    await runFfmpegConvert(saved.filePath, newFilePath, ffArgs);
+    try { if (newFilePath !== saved.filePath && fs.existsSync(saved.filePath)) fs.unlinkSync(saved.filePath); } catch (_) {}
+    const stat = fs.statSync(newFilePath);
+    tunnelStore.set(saved.id, {
+      filePath: newFilePath,
+      filename: newFilename,
+      mimeType: MIME_TYPES[outExt] || 'application/octet-stream',
+      size: stat.size,
+      createdAt: Date.now()
+    });
+    return {
+      status: 'tunnel',
+      id: saved.id,
+      url: saved.url,
+      filename: newFilename,
+      size: stat.size,
+      engine: 'ig-native'
+    };
+  }
+
+  return {
+    status: 'tunnel',
+    id: saved.id,
+    url: saved.url,
+    filename: saved.filename,
+    size: saved.size,
+    engine: 'ig-native'
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Native X (Twitter) 3-layer unauthenticated helper (FxTwitter -> VxTwitter -> Syndication)
+// Supports videos, NSFW/age-gated clips, 4-photo/video carousels, GIFs, quote posts & t.co links
+// ---------------------------------------------------------------------------
+const TWITTER_STATUS_RE = /^https?:\/\/(?:(?:www|mobile|m)\.)?(?:x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|fixvx\.com|twittpr\.com)\/(?:([^/?#]+)\/status(?:es)?\/|i\/(?:web\/)?status\/)(\d+)/i;
+const TWITTER_ANY_RE = /^https?:\/\/(?:(?:www|mobile|m)\.)?(?:x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|fixvx\.com|twittpr\.com|t\.co)\//i;
+const TWITTER_TCO_RE = /^https?:\/\/t\.co\/[A-Za-z0-9]+/i;
+
+function normalizeTwitterUrlForFallback(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase().replace(/^(?:www|mobile|m)\./, '');
+    if (['twitter.com', 'fxtwitter.com', 'vxtwitter.com', 'fixupx.com', 'fixvx.com', 'twittpr.com'].includes(host)) {
+      parsed.hostname = 'x.com';
+      return parsed.href;
+    }
+  } catch (_) {}
+  return rawUrl;
+}
+
+function fetchJsonWithSignal(apiUrl, timeoutMs, externalSignal) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timer);
+      return Promise.reject(new HttpError(499, 'error.api.cancelled', '已取消下載'));
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  return fetch(apiUrl, {
+    headers: {
+      'Accept': 'application/json',
+      'User-Agent': 'CobaltMediaDownloader/2.0 (+https://github.com/a9181873/cobalt-downloader)'
+    },
+    signal: controller.signal
+  }).then(async (resp) => {
+    if (!resp.ok) return null;
+    return resp.json();
+  }).finally(() => {
+    clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+  });
+}
+
+async function resolveTwitterUrl(rawUrl, signal) {
+  let current = rawUrl;
+  for (let hop = 0; hop < 2 && TWITTER_TCO_RE.test(current); hop += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const onAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) {
+        clearTimeout(timer);
+        throw new HttpError(499, 'error.api.cancelled', '已取消下載');
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    try {
+      const resp = await fetch(current, {
+        redirect: 'manual',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36'
+        },
+        signal: controller.signal
+      });
+      const loc = resp.headers.get('location');
+      if (!loc) break;
+      const nextHref = new URL(loc, current).href;
+      current = await validateMediaUrl(nextHref);
+    } finally {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    }
+  }
+  return current;
+}
+
+function toOrigTwimgPhoto(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return '';
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.hostname.toLowerCase() === 'pbs.twimg.com' && parsed.pathname.startsWith('/media/')) {
+      parsed.searchParams.set('name', 'orig');
+      return parsed.href;
+    }
+  } catch (_) {}
+  return rawUrl;
+}
+
+function detectTwitterPhotoExt(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    const fmt = (parsed.searchParams.get('format') || '').toLowerCase();
+    if (fmt === 'png') return '.png';
+    if (fmt === 'webp') return '.webp';
+    const ext = path.extname(parsed.pathname).toLowerCase();
+    if (['.png', '.webp', '.jpg', '.jpeg'].includes(ext)) return ext === '.jpeg' ? '.jpg' : ext;
+  } catch (_) {}
+  return '.jpg';
+}
+
+function pickBestTwitterVideoUrl(variants, fallbackUrl, videoQuality = 'max') {
+  const candidates = [];
+  for (const v of Array.isArray(variants) ? variants : []) {
+    const u = typeof v?.url === 'string' ? v.url : '';
+    if (!u) continue;
+    const isMp4 = v.content_type === 'video/mp4' || v.container === 'mp4' || /\.mp4(?:$|\?)/i.test(u);
+    if (!isMp4 || /\.m3u8(?:$|\?)/i.test(u)) continue;
+    let width = Number(v.width) || 0;
+    let height = Number(v.height) || 0;
+    if (!width || !height) {
+      const dimMatch = /\/(\d{2,5})x(\d{2,5})\//.exec(u);
+      if (dimMatch) {
+        width = Number(dimMatch[1]);
+        height = Number(dimMatch[2]);
+      }
+    }
+    const shortSide = width > 0 && height > 0 ? Math.min(width, height) : 0;
+    const pixels = width * height;
+    const bitrate = Number(v.bitrate) || 0;
+    candidates.push({ url: u, shortSide, pixels, bitrate });
+  }
+
+  if (!candidates.length) {
+    return typeof fallbackUrl === 'string' && /^https?:\/\//i.test(fallbackUrl) && !/\.m3u8(?:$|\?)/i.test(fallbackUrl)
+      ? fallbackUrl
+      : '';
+  }
+
+  candidates.sort((a, b) => (b.shortSide - a.shortSide) || (b.bitrate - a.bitrate) || (b.pixels - a.pixels));
+  if (videoQuality !== 'max') {
+    const cap = Number(videoQuality) || 1080;
+    const withinCap = candidates.filter((c) => c.shortSide > 0 && c.shortSide <= cap);
+    if (withinCap.length) return withinCap[0].url;
+    if (candidates.some((c) => c.shortSide > 0)) return candidates[candidates.length - 1].url;
+  }
+  return candidates[0].url;
+}
+
+async function queryTwitterPost(rawUrl, { signal } = {}) {
+  const resolvedUrl = await resolveTwitterUrl(rawUrl, signal);
+  const match = resolvedUrl.match(TWITTER_STATUS_RE);
+  if (!match) return null;
+  const urlScreenName = match[1] || '';
+  const tweetId = match[2];
+
+  // Layer 1: FxTwitter public JSON API (handles NSFW/age-gated, variants, photos, GIFs & quotes)
+  try {
+    const fx = await fetchJsonWithSignal(`https://api.fxtwitter.com/i/status/${tweetId}`, 9000, signal);
+    const tweet = fx?.code === 200 ? fx.tweet : null;
+    if (tweet) {
+      const mediaObj = (tweet.media?.all?.length ? tweet.media : null) ||
+        (tweet.quote?.media?.all?.length ? tweet.quote.media : null);
+      if (mediaObj?.all?.length) {
+        const media = [];
+        for (const item of mediaObj.all) {
+          if (item.type === 'video' || item.type === 'gif') {
+            const isGif = item.type === 'gif' || /\/tweet_video\//i.test(item.url || '');
+            const variants = item.variants || item.formats || [];
+            const bestUrl = pickBestTwitterVideoUrl(variants, item.url, 'max');
+            if (bestUrl) {
+              media.push({
+                type: isGif ? 'gif' : 'video',
+                url: bestUrl,
+                variants,
+                thumb: item.thumbnail_url || '',
+                ext: '.mp4',
+                duration: Number(item.duration) || 0
+              });
+            }
+          } else if (item.type === 'photo' && item.url) {
+            media.push({
+              type: 'photo',
+              url: toOrigTwimgPhoto(item.url),
+              variants: [],
+              thumb: item.url,
+              ext: detectTwitterPhotoExt(item.url),
+              duration: 0
+            });
+          }
+        }
+        if (media.length) {
+          return {
+            id: tweetId,
+            username: tweet.author?.screen_name || urlScreenName || 'x',
+            authorName: tweet.author?.name || tweet.author?.screen_name || 'X',
+            text: String(tweet.text || ''),
+            media
+          };
+        }
+      }
+    }
+  } catch (err) {
+    if (signal?.aborted || err?.statusCode === 499) throw err;
+  }
+
+  // Layer 2: VxTwitter (BetterTwitFix) independent public JSON API
+  try {
+    const vx = await fetchJsonWithSignal(`https://api.vxtwitter.com/i/status/${tweetId}`, 9000, signal);
+    const extList = Array.isArray(vx?.media_extended) && vx.media_extended.length
+      ? vx.media_extended
+      : (Array.isArray(vx?.qrt?.media_extended) ? vx.qrt.media_extended : []);
+    if (extList.length) {
+      const media = [];
+      for (const item of extList) {
+        if ((item.type === 'video' || item.type === 'gif') && item.url) {
+          const isGif = item.type === 'gif' || /\/tweet_video\//i.test(item.url);
+          media.push({
+            type: isGif ? 'gif' : 'video',
+            url: item.url,
+            variants: [{ url: item.url, bitrate: 0, width: item.size?.width, height: item.size?.height }],
+            thumb: item.thumbnail_url || '',
+            ext: '.mp4',
+            duration: (Number(item.duration_millis) || 0) / 1000
+          });
+        } else if ((item.type === 'image' || item.type === 'photo') && item.url) {
+          media.push({
+            type: 'photo',
+            url: toOrigTwimgPhoto(item.url),
+            variants: [],
+            thumb: item.url,
+            ext: detectTwitterPhotoExt(item.url),
+            duration: 0
+          });
+        }
+      }
+      if (media.length) {
+        return {
+          id: tweetId,
+          username: vx.user_screen_name || urlScreenName || 'x',
+          authorName: vx.user_name || vx.user_screen_name || 'X',
+          text: String(vx.text || ''),
+          media
+        };
+      }
+    }
+  } catch (err) {
+    if (signal?.aborted || err?.statusCode === 499) throw err;
+  }
+
+  // Layer 3: Official Twitter Syndication widget endpoint (zero third-party dependency)
+  try {
+    const token = ((Number(tweetId) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
+    const syn = await fetchJsonWithSignal(
+      `https://cdn.syndication.twimg.com/tweet-result?id=${tweetId}&lang=en&token=${token}`,
+      9000,
+      signal
+    );
+    if (syn && syn.__typename === 'Tweet') {
+      const details = Array.isArray(syn.mediaDetails) && syn.mediaDetails.length
+        ? syn.mediaDetails
+        : (Array.isArray(syn.quoted_tweet?.mediaDetails) ? syn.quoted_tweet.mediaDetails : []);
+      if (details.length) {
+        const media = [];
+        for (const item of details) {
+          if (item.type === 'video' || item.type === 'animated_gif') {
+            const variants = item.video_info?.variants || [];
+            const bestUrl = pickBestTwitterVideoUrl(variants, '', 'max');
+            if (bestUrl) {
+              media.push({
+                type: item.type === 'animated_gif' ? 'gif' : 'video',
+                url: bestUrl,
+                variants,
+                thumb: item.media_url_https || '',
+                ext: '.mp4',
+                duration: (Number(item.video_info?.duration_millis) || 0) / 1000
+              });
+            }
+          } else if (item.type === 'photo' && item.media_url_https) {
+            media.push({
+              type: 'photo',
+              url: toOrigTwimgPhoto(item.media_url_https),
+              variants: [],
+              thumb: item.media_url_https,
+              ext: detectTwitterPhotoExt(item.media_url_https),
+              duration: 0
+            });
+          }
+        }
+        if (media.length) {
+          return {
+            id: tweetId,
+            username: syn.user?.screen_name || urlScreenName || 'x',
+            authorName: syn.user?.name || syn.user?.screen_name || 'X',
+            text: String(syn.text || ''),
+            media
+          };
+        }
+      }
+    }
+  } catch (err) {
+    if (signal?.aborted || err?.statusCode === 499) throw err;
+  }
+
+  return null;
+}
+
+async function tryTwitterMedia(url, bodyOrMode, req, { onEvent, signal } = {}) {
+  if (!TWITTER_ANY_RE.test(url)) return null;
+  const body = typeof bodyOrMode === 'object' && bodyOrMode ? bodyOrMode : { downloadMode: bodyOrMode || 'auto' };
+  const downloadMode = pick(body.downloadMode, ENUMS.downloadMode, 'auto');
+  const videoQuality = pick(body.videoQuality, ENUMS.videoQuality, '1080');
+
+  let post;
+  try {
+    if (onEvent) onEvent({ type: 'stage', message: '🔍 正在透過多層免登入通道解析 X (Twitter) 貼文...' });
+    post = await queryTwitterPost(url, { signal });
+  } catch (err) {
+    if (signal?.aborted || err?.statusCode === 499) throw err;
+    return null;
+  }
+  if (!post || !post.media.length) return null;
+
+  const username = post.username || 'x';
+  const cleanText = post.text
+    .replace(/https?:\/\/t\.co\/\S+/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
+    .slice(0, 45);
+  const baseTitle = cleanText ? `${cleanText} (@${username})` : `x_${username}_${post.id}`;
+
+  const resolveItemUrl = (item) => (
+    item.type === 'video' || item.type === 'gif'
+      ? pickBestTwitterVideoUrl(item.variants, item.url, videoQuality) || item.url
+      : item.url
+  );
+
+  // Multi-media carousel (2-4 photos/videos): return Cobalt picker
+  if (post.media.length > 1 && downloadMode === 'auto') {
+    if (onEvent) onEvent({ type: 'stage', message: `📥 正在下載 X 多圖/影片貼文 (共 ${post.media.length} 項)...` });
+    const picker = [];
+    for (let i = 0; i < post.media.length; i += 1) {
+      const item = post.media[i];
+      if (onEvent) {
+        onEvent({ type: 'progress', percent: Math.round(((i + 1) / post.media.length) * 100), speed: `項目 ${i + 1}/${post.media.length}`, eta: '' });
+      }
+      const saved = await saveRemoteMediaToTunnel(
+        resolveItemUrl(item),
+        `x_${username}_${post.id}_${i + 1}${item.ext}`,
+        req,
+        { signal, referer: 'https://x.com/', sourceName: 'X (Twitter)', errorCode: 'error.api.twitter.cdn' }
+      );
+      picker.push({
+        type: item.type === 'photo' ? '圖片' : '影片',
+        id: saved.id,
+        filename: saved.filename,
+        size: saved.size,
+        url: saved.url,
+        thumb: item.thumb
+      });
+    }
+    return { status: 'picker', picker, engine: 'x-native' };
+  }
+
+  let targetMedia = post.media[0];
+  if (downloadMode === 'audio') {
+    targetMedia = post.media.find((m) => m.type === 'video');
+    if (!targetMedia) {
+      throw new HttpError(400, 'error.api.twitter.no_audio', '此 X (Twitter) 貼文僅含圖片或無聲 GIF，無法轉為音訊');
+    }
+  } else if (downloadMode === 'mute' || downloadMode === 'gif') {
+    targetMedia = post.media.find((m) => m.type === 'video' || m.type === 'gif');
+    if (!targetMedia) {
+      throw new HttpError(400, 'error.api.twitter.no_video', '此 X (Twitter) 貼文只有圖片，無法轉為影片或動圖');
+    }
+  }
+
+  const targetUrl = resolveItemUrl(targetMedia);
+  const label = targetMedia.type === 'photo' ? '高畫質原圖' : (targetMedia.type === 'gif' ? '動圖短片' : '高畫質影片');
+  if (onEvent) onEvent({ type: 'stage', message: `⬇️ 正在從 X (Twitter) 高速下載${label}...` });
+  const saved = await saveRemoteMediaToTunnel(
+    targetUrl,
+    `${baseTitle}${targetMedia.ext}`,
+    req,
+    { onEvent, signal, referer: 'https://x.com/', sourceName: 'X (Twitter)', errorCode: 'error.api.twitter.cdn' }
+  );
+
+  if ((targetMedia.type === 'video' || targetMedia.type === 'gif') &&
+      (downloadMode === 'audio' || downloadMode === 'mute' || downloadMode === 'gif')) {
+    if (onEvent) onEvent({ type: 'stage', message: '🎬 正在使用 FFmpeg 轉換格式...' });
+    let outExt = '.mp4';
+    let ffArgs = [];
+    if (downloadMode === 'audio') {
+      const af = pick(body.audioFormat, ENUMS.audioFormat, 'mp3');
+      const ab = pick(body.audioBitrate, ENUMS.audioBitrate, '320');
+      const mapExt = { mp3: '.mp3', best: '.m4a', wav: '.wav', ogg: '.ogg', opus: '.opus' };
+      const mapCodec = {
+        mp3: ['-vn', '-c:a', 'libmp3lame', '-b:a', `${ab}k`],
+        best: ['-vn', '-c:a', 'aac', '-b:a', `${ab}k`],
+        wav: ['-vn', '-c:a', 'pcm_s16le'],
+        ogg: ['-vn', '-c:a', 'libvorbis', '-b:a', `${ab}k`],
+        opus: ['-vn', '-c:a', 'libopus', '-b:a', `${ab}k`]
+      };
+      outExt = mapExt[af];
+      ffArgs = mapCodec[af];
+    } else if (downloadMode === 'mute') {
+      outExt = '.mp4';
+      ffArgs = ['-an', '-c:v', 'copy', '-movflags', '+faststart'];
+    } else if (downloadMode === 'gif') {
+      outExt = '.gif';
+      ffArgs = ['-vf', 'fps=15,scale=480:-1:flags=lanczos'];
+    }
+
+    const newFilename = `${baseTitle}${outExt}`;
+    const newFilePath = path.join(DOWNLOAD_DIR, `${saved.id}_${newFilename}`);
+    await runFfmpegConvert(saved.filePath, newFilePath, ffArgs);
+    try { if (newFilePath !== saved.filePath && fs.existsSync(saved.filePath)) fs.unlinkSync(saved.filePath); } catch (_) {}
+    const stat = fs.statSync(newFilePath);
+    tunnelStore.set(saved.id, {
+      filePath: newFilePath,
+      filename: newFilename,
+      mimeType: MIME_TYPES[outExt] || 'application/octet-stream',
+      size: stat.size,
+      createdAt: Date.now()
+    });
+    return {
+      status: 'tunnel',
+      id: saved.id,
+      url: saved.url,
+      filename: newFilename,
+      size: stat.size,
+      engine: 'x-native'
+    };
+  }
+
+  return {
+    status: 'tunnel',
+    id: saved.id,
+    url: saved.url,
+    filename: saved.filename,
+    size: saved.size,
+    engine: 'x-native'
+  };
+}
+
 function killProcessTree(child) {
   if (!child || child.exitCode !== null) return;
   try {
@@ -733,7 +1666,7 @@ function runYtDlpExec(args, { timeout, maxBuffer }) {
 async function fetchMediaPreview(url, cookieSource, owner) {
   if (THREADS_ANY_RE.test(url)) {
     try {
-      const post = await queryThreadsPost(url);
+      const { post } = await queryThreadsPost(url);
       if (post) {
         const nodes = extractThreadsMediaNodes(post);
         const caption = String(post.caption?.text || '').replace(/\s+/g, ' ').trim();
@@ -741,14 +1674,50 @@ async function fetchMediaPreview(url, cookieSource, owner) {
         return {
           title: caption.slice(0, 200) || `Threads 貼文 ${username}`,
           uploader: String(post.user?.full_name || username || 'Threads').slice(0, 120),
-          duration: 0,
+          duration: Math.round(nodes[0]?.duration || 0),
           thumbnail: nodes[0]?.thumb || '',
           extractor: nodes.length > 1 ? `Threads (${nodes.length} 個媒體)` : 'Threads'
         };
       }
     } catch (_) {}
   }
-  const args = [...baseYtDlpArgs(), ...cookieArgs(cookieSource, owner), '--dump-single-json', '--', url];
+  if (INSTAGRAM_ANY_RE.test(url)) {
+    try {
+      const { post } = await queryInstagramPost(url);
+      if (post) {
+        const nodes = extractThreadsMediaNodes(post);
+        const rawCaption = post.caption?.text || post.edge_media_to_caption?.edges?.[0]?.node?.text || '';
+        const caption = String(rawCaption).replace(/\s+/g, ' ').trim();
+        const uname = post.user?.username || post.owner?.username || '';
+        const handle = uname ? `@${uname}` : '';
+        return {
+          title: caption.slice(0, 200) || `Instagram 貼文 ${handle}`,
+          uploader: String(post.user?.full_name || handle || 'Instagram').slice(0, 120),
+          duration: Math.round(nodes[0]?.duration || 0),
+          thumbnail: nodes[0]?.thumb || '',
+          extractor: nodes.length > 1 ? `Instagram (${nodes.length} 個媒體)` : 'Instagram'
+        };
+      }
+    } catch (_) {}
+  }
+  if (TWITTER_ANY_RE.test(url)) {
+    try {
+      const post = await queryTwitterPost(url);
+      if (post && post.media.length) {
+        const caption = post.text.replace(/https?:\/\/t\.co\/\S+/gi, '').replace(/\s+/g, ' ').trim();
+        const handle = post.username ? `@${post.username}` : 'X';
+        return {
+          title: caption.slice(0, 200) || `X 貼文 ${handle}`,
+          uploader: String(post.authorName || handle).slice(0, 120),
+          duration: Math.round(post.media[0]?.duration || 0),
+          thumbnail: post.media[0]?.thumb || '',
+          extractor: post.media.length > 1 ? `X (${post.media.length} 個媒體)` : 'X (Twitter)'
+        };
+      }
+    } catch (_) {}
+  }
+  const fallbackUrl = normalizeSocialUrlForFallback(url);
+  const args = [...baseYtDlpArgs(), ...cookieArgs(cookieSource, owner), '--dump-single-json', '--', fallbackUrl];
   const { stdout } = await runYtDlpExec(args, { timeout: 25000, maxBuffer: 32 * 1024 * 1024 });
   let info;
   try {
@@ -1396,10 +2365,23 @@ async function handle(req, res) {
               signal: abortController.signal
             });
             if (threadsSpecial) return threadsSpecial;
-            return runLocalDownload(body, url, req, { onEvent: sendLine, signal: abortController.signal });
+            const igSpecial = await tryInstagramMedia(url, body, req, {
+              onEvent: sendLine,
+              signal: abortController.signal
+            });
+            if (igSpecial) return igSpecial;
+            const twitterSpecial = await tryTwitterMedia(url, body, req, {
+              onEvent: sendLine,
+              signal: abortController.signal
+            });
+            if (twitterSpecial) return twitterSpecial;
+            return runLocalDownload(body, normalizeSocialUrlForFallback(url), req, {
+              onEvent: sendLine,
+              signal: abortController.signal
+            });
           });
         },
-        runOfficial: () => forwardToUpstream(body, url, req),
+        runOfficial: () => forwardToUpstream(body, normalizeSocialUrlForFallback(url), req),
         signal: abortController.signal,
         onOfficialAttempt: (isFallback) => sendLine({
           type: 'stage',
@@ -1449,9 +2431,13 @@ async function handle(req, res) {
         runLocal: () => downloadLimiter.run(async () => {
           const threadsSpecial = await tryThreadsCarouselOrPhoto(url, body, req);
           if (threadsSpecial) return threadsSpecial;
-          return runLocalDownload(body, url, req);
+          const igSpecial = await tryInstagramMedia(url, body, req);
+          if (igSpecial) return igSpecial;
+          const twitterSpecial = await tryTwitterMedia(url, body, req);
+          if (twitterSpecial) return twitterSpecial;
+          return runLocalDownload(body, normalizeSocialUrlForFallback(url), req);
         }),
-        runOfficial: () => forwardToUpstream(body, url, req)
+        runOfficial: () => forwardToUpstream(body, normalizeSocialUrlForFallback(url), req)
       });
       return sendJson(res, 200, result);
     } catch (err) {

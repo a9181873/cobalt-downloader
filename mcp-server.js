@@ -61,6 +61,11 @@ const TOOLS = [
           enum: ['mp3', 'best', 'wav', 'ogg', 'opus'],
           description: '當 mode=audio 時的音訊格式（預設 mp3）'
         },
+        engine_mode: {
+          type: 'string',
+          enum: ['auto', 'yt-dlp', 'cobalt-official'],
+          description: '下載引擎：auto=依序選擇可用引擎，yt-dlp=yt-dlp，cobalt-official=Cobalt 官方引擎（預設 auto）'
+        },
         save_to_dir: {
           type: 'string',
           description: '選填：要將下載完的檔案存到本機哪個資料夾絕對路徑（例如 /path/to/downloads）。留空則只回傳下載連結。'
@@ -95,6 +100,67 @@ async function downloadFileToDisk(fileUrl, targetDir, fallbackName) {
   return fullPath;
 }
 
+function sanitizeDiagnosticText(value, maxLength = 220) {
+  if (typeof value !== 'string') return '';
+  let text = value
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  text = text
+    .replace(/\b(?:https?|ftp):\/\/[^\s"'<>]+/gi, '[URL redacted]')
+    .replace(/\bhttps?%3a%2f%2f[^\s"'<>]+/gi, '[URL redacted]')
+    .replace(/\b(?:authorization|cookie|set-cookie)\s*[:=].*$/i, '[sensitive header redacted]')
+    .replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
+    .replace(/([?&](?:token|signature|sig|key|auth|credential|expires|policy|x-amz-[a-z0-9_-]+)=)[^&\s]+/gi, '$1[redacted]');
+  return text.slice(0, maxLength);
+}
+
+function safeDiagnosticIdentifier(value, maxLength) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > maxLength) return '';
+  return /^[A-Za-z0-9._:-]+$/.test(value) ? value : '';
+}
+
+function createApiError(data, statusCode) {
+  const apiError = data?.error;
+  const messageValue = typeof apiError === 'string'
+    ? apiError
+    : apiError?.message || apiError?.code || data?.message || `HTTP ${statusCode}`;
+  const message = sanitizeDiagnosticText(messageValue) || `HTTP ${statusCode}`;
+  const requestId = [data?.request_id, data?.requestId, apiError?.request_id, apiError?.requestId]
+    .map((value) => safeDiagnosticIdentifier(value, 80))
+    .find(Boolean) || '';
+  const attempts = Array.isArray(apiError?.attempts)
+    ? apiError.attempts.slice(0, 5).flatMap((attempt) => {
+      if (!attempt || typeof attempt !== 'object') return [];
+      const summary = {
+        engine: safeDiagnosticIdentifier(attempt.engine, 40) || 'unknown',
+        code: safeDiagnosticIdentifier(attempt.code, 80),
+        status_code: Number.isInteger(attempt.status_code) && attempt.status_code >= 100 && attempt.status_code <= 599
+          ? attempt.status_code
+          : null,
+        message: sanitizeDiagnosticText(attempt.message, 180)
+      };
+      return [summary];
+    })
+    : [];
+  const details = [];
+  if (requestId) details.push(`request_id: ${requestId}`);
+  if (attempts.length) {
+    details.push(`attempts: ${attempts.map((attempt, index) => {
+      const fields = [`${index + 1}. ${attempt.engine}`];
+      if (attempt.code) fields.push(attempt.code);
+      if (attempt.status_code !== null) fields.push(`HTTP ${attempt.status_code}`);
+      if (attempt.message) fields.push(attempt.message);
+      return fields.join(' — ');
+    }).join(' | ')}`);
+  }
+  const error = new Error(details.length ? `${message} (${details.join('; ')})` : message);
+  error.statusCode = statusCode;
+  if (requestId) error.requestId = requestId;
+  if (attempts.length) error.attempts = attempts;
+  return error;
+}
+
 async function postWithFallback(endpointPath, payload) {
   const bases = [API_BASE];
   if (FALLBACK_BASE && FALLBACK_BASE !== API_BASE) bases.push(FALLBACK_BASE);
@@ -108,16 +174,30 @@ async function postWithFallback(endpointPath, payload) {
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(150000)
       });
-      const data = await resp.json();
-      if (!resp.ok || data.status === 'error') {
-        throw new Error(data?.error?.message || data?.error?.code || data?.error || `HTTP ${resp.status}`);
+      let data;
+      try {
+        data = await resp.json();
+      } catch (parseError) {
+        if (resp.ok) throw new Error('Cobalt API 回傳無效 JSON');
+      }
+      if (!resp.ok || data?.status === 'error') {
+        const apiError = createApiError(data, resp.status);
+        if (resp.status >= 400 && resp.status < 500) throw apiError;
+        lastError = apiError;
+        continue;
       }
       return data;
     } catch (err) {
+      if (err?.statusCode >= 400 && err.statusCode < 500) throw err;
       lastError = err;
     }
   }
-  throw lastError || new Error('無法連線至 Cobalt 下載伺服器');
+  if (!lastError) throw new Error('無法連線至 Cobalt 下載伺服器');
+  const safeError = new Error(sanitizeDiagnosticText(lastError.message) || '無法連線至 Cobalt 下載伺服器');
+  if (lastError.statusCode !== undefined) safeError.statusCode = lastError.statusCode;
+  if (lastError.requestId) safeError.requestId = lastError.requestId;
+  if (lastError.attempts) safeError.attempts = lastError.attempts;
+  throw safeError;
 }
 
 async function callTool(name, args) {
@@ -126,11 +206,16 @@ async function callTool(name, args) {
   }
 
   if (name === 'cobalt_download_media') {
+    const engineMode = args?.engine_mode === undefined ? 'auto' : args.engine_mode;
+    if (!['auto', 'yt-dlp', 'cobalt-official'].includes(engineMode)) {
+      throw new Error('Invalid engine_mode: expected auto, yt-dlp, or cobalt-official');
+    }
     const payload = {
       url: String(args?.url || ''),
       downloadMode: args?.mode || 'auto',
       videoQuality: args?.quality || '1080',
-      audioFormat: args?.audio_format || 'mp3'
+      audioFormat: args?.audio_format || 'mp3',
+      engineMode
     };
     const data = await postWithFallback('/api/cobalt', payload);
 

@@ -1036,6 +1036,114 @@ function isSuccess(result) {
   return result && result.statusCode === 200 && result.body && result.body.status !== 'error';
 }
 
+function safeDiagnosticCode(value, fallback = 'error.api.engine.failure') {
+  return typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,80}$/.test(value)
+    ? value
+    : fallback;
+}
+
+function safeDiagnosticMessage(value, fallback = 'Engine request failed') {
+  if (typeof value !== 'string') return fallback;
+  const message = value
+    .replace(/https?:\/\/[^\s<>"']+/gi, '[redacted URL]')
+    .replace(/\bBearer\s+[^\s,;]+/gi, 'Bearer [redacted]')
+    .replace(/\b(?:authorization|proxy-authorization|cookie|set-cookie)\s*[:=]\s*[^,]*/gi, '[redacted header]')
+    .replace(/\b(access[_-]?token|refresh[_-]?token|token|password|secret|api[_-]?key|signature|sig)\s*[:=]\s*[^&\s,;]+/gi, '$1=[redacted]')
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ')
+    .trim()
+    .slice(0, 240);
+  return message || fallback;
+}
+
+function diagnosticAttempt(engine, err) {
+  const status = Number(err?.statusCode);
+  return {
+    engine,
+    code: safeDiagnosticCode(err?.code),
+    status_code: Number.isInteger(status) && status >= 100 && status <= 599 ? status : null,
+    message: safeDiagnosticMessage(err?.message)
+  };
+}
+
+class EngineDiagnosticError extends HttpError {
+  constructor(err, attempts, requestId) {
+    const primary = attempts[0];
+    const status = primary?.status_code || Number(err?.statusCode);
+    super(
+      Number.isInteger(status) && status >= 100 && status <= 599 ? status : 500,
+      primary?.code || safeDiagnosticCode(err?.code),
+      primary?.message || safeDiagnosticMessage(err?.message)
+    );
+    this.requestId = requestId;
+    this.attempts = attempts;
+  }
+}
+
+function upstreamFailure(result) {
+  const responseBody = result?.body && typeof result.body === 'object' ? result.body : {};
+  const error = responseBody.error && typeof responseBody.error === 'object' ? responseBody.error : {};
+  const responseStatus = Number(result?.statusCode);
+  const statusCode = Number.isInteger(responseStatus) && responseStatus >= 100 && responseStatus <= 599
+    ? (responseStatus === 200 ? 400 : responseStatus)
+    : 502;
+  return new HttpError(
+    statusCode,
+    safeDiagnosticCode(error.code, 'error.api.upstream'),
+    safeDiagnosticMessage(error.message, 'Official Cobalt engine could not process this link')
+  );
+}
+
+function shouldFallbackFromLocal(err, signal) {
+  return !signal?.aborted && err?.statusCode !== 429 && err?.statusCode !== 499 &&
+    err?.code !== 'error.api.busy' && err?.code !== 'error.api.cancelled' && err?.name !== 'AbortError';
+}
+
+async function coordinateEngineAttempts(engine, requestId, { runLocal, runOfficial, signal, onOfficialAttempt }) {
+  const attempts = [];
+  const attempt = async (engineName, operation, official = false) => {
+    try {
+      const result = await operation();
+      if (official && !isSuccess(result)) {
+        const err = upstreamFailure(result);
+        attempts.push(diagnosticAttempt(engineName, err));
+        return { error: err };
+      }
+      return { result: official ? result.body : result };
+    } catch (err) {
+      attempts.push(diagnosticAttempt(engineName, err));
+      return { error: err };
+    }
+  };
+
+  if (engine === 'cobalt-official') {
+    if (onOfficialAttempt) onOfficialAttempt(false);
+    const official = await attempt('cobalt-official', runOfficial, true);
+    if (official.error) throw new EngineDiagnosticError(official.error, attempts, requestId);
+    return official.result;
+  }
+
+  const local = await attempt('yt-dlp', runLocal);
+  if (!local.error) return local.result;
+  if (engine === 'auto' && UPSTREAM && shouldFallbackFromLocal(local.error, signal)) {
+    if (onOfficialAttempt) onOfficialAttempt(true);
+    const official = await attempt('cobalt-official', runOfficial, true);
+    if (!official.error) return official.result;
+  }
+  throw new EngineDiagnosticError(local.error, attempts, requestId);
+}
+
+function engineErrorPayload(err) {
+  return {
+    status: 'error',
+    error: {
+      code: err.code,
+      message: err.message,
+      request_id: err.requestId,
+      attempts: err.attempts
+    }
+  };
+}
+
 // ---------------------------------------------------------------------------
 // File streaming (supports HTTP Range for iOS Safari / players)
 // ---------------------------------------------------------------------------
@@ -1246,6 +1354,7 @@ async function handle(req, res) {
     const body = await readJsonBody(req);
     const url = await validateMediaUrl(body.url);
     const engine = pick(body.engineMode, ENUMS.engineMode, 'auto');
+    const requestId = crypto.randomBytes(16).toString('hex');
 
     const abortController = new AbortController();
     let responseFinished = false;
@@ -1256,7 +1365,8 @@ async function handle(req, res) {
     res.writeHead(200, {
       'Content-Type': 'application/x-ndjson; charset=utf-8',
       'Cache-Control': 'no-store',
-      'X-Accel-Buffering': 'no'
+      'X-Accel-Buffering': 'no',
+      'X-Request-ID': requestId
     });
 
     const sendLine = (obj) => {
@@ -1267,22 +1377,20 @@ async function handle(req, res) {
     const keepaliveTimer = setInterval(() => sendLine({ type: 'ping' }), 15000);
 
     try {
-      if (engine === 'cobalt-official') {
-        if (!UPSTREAM) throw new HttpError(400, 'error.api.engine.unavailable', '此伺服器未啟用官方 Cobalt 引擎');
-        sendLine({ type: 'stage', message: '🚀 正在透過官方 Cobalt 引擎解析...' });
-        const result = await forwardToUpstream(body, url, req);
-        if (!isSuccess(result)) {
-          throw new HttpError(400, 'error.api.upstream', result.body?.error?.message || result.body?.error?.code || '官方引擎無法下載此連結');
-        }
-        sendLine({ type: 'done', result: result.body });
-      } else {
-        let localErr = null;
-        try {
+      if (engine === 'cobalt-official' && !UPSTREAM) {
+        throw new EngineDiagnosticError(
+          new HttpError(400, 'error.api.engine.unavailable', '此伺服器未啟用官方 Cobalt 引擎'),
+          [],
+          requestId
+        );
+      }
+      const result = await coordinateEngineAttempts(engine, requestId, {
+        runLocal: () => {
           const stats = downloadLimiter.stats();
           if (stats.active >= MAX_JOBS) {
             sendLine({ type: 'stage', message: `⏳ 排隊等候中（前方尚有 ${stats.queued + 1} 個任務）...` });
           }
-          const result = await downloadLimiter.run(async () => {
+          return downloadLimiter.run(async () => {
             const threadsSpecial = await tryThreadsCarouselOrPhoto(url, body, req, {
               onEvent: sendLine,
               signal: abortController.signal
@@ -1290,29 +1398,28 @@ async function handle(req, res) {
             if (threadsSpecial) return threadsSpecial;
             return runLocalDownload(body, url, req, { onEvent: sendLine, signal: abortController.signal });
           });
-          sendLine({ type: 'done', result });
-        } catch (err) {
-          localErr = err;
-        }
-
-        if (localErr) {
-          if (abortController.signal.aborted) {
-            sendLine({ type: 'error', message: '已取消下載' });
-          } else if (engine === 'auto' && UPSTREAM) {
-            sendLine({ type: 'stage', message: '🔄 自動切換至官方 Cobalt 備援引擎重試...' });
-            const fallback = await forwardToUpstream(body, url, req);
-            if (isSuccess(fallback)) {
-              sendLine({ type: 'done', result: fallback.body });
-            } else {
-              throw localErr;
-            }
-          } else {
-            throw localErr;
-          }
-        }
-      }
+        },
+        runOfficial: () => forwardToUpstream(body, url, req),
+        signal: abortController.signal,
+        onOfficialAttempt: (isFallback) => sendLine({
+          type: 'stage',
+          message: isFallback
+            ? '🔄 自動切換至官方 Cobalt 備援引擎重試...'
+            : '🚀 正在透過官方 Cobalt 引擎解析...'
+        })
+      });
+      sendLine({ type: 'done', result });
     } catch (err) {
-      sendLine({ type: 'error', message: err.message || '下載失敗' });
+      const diagnostic = err instanceof EngineDiagnosticError
+        ? err
+        : new EngineDiagnosticError(err, [], requestId);
+      sendLine({
+        type: 'error',
+        code: diagnostic.code,
+        message: diagnostic.message,
+        request_id: requestId,
+        attempts: diagnostic.attempts
+      });
     } finally {
       clearInterval(keepaliveTimer);
       responseFinished = true;
@@ -1327,32 +1434,32 @@ async function handle(req, res) {
     const url = await validateMediaUrl(body.url);
     const engine = pick(body.engineMode, ENUMS.engineMode, 'auto');
 
-    if (engine === 'cobalt-official') {
-      if (!UPSTREAM) return sendError(res, 400, 'error.api.engine.unavailable', '此伺服器未啟用官方 Cobalt 引擎');
-      const result = await forwardToUpstream(body, url, req);
-      return sendJson(res, result.statusCode, result.body);
+    const requestId = crypto.randomBytes(16).toString('hex');
+    if (engine === 'cobalt-official' && !UPSTREAM) {
+      const unavailable = new EngineDiagnosticError(
+        new HttpError(400, 'error.api.engine.unavailable', '此伺服器未啟用官方 Cobalt 引擎'),
+        [],
+        requestId
+      );
+      return sendJson(res, unavailable.statusCode, engineErrorPayload(unavailable));
     }
 
-    let localError;
     try {
-      const result = await downloadLimiter.run(async () => {
-        const threadsSpecial = await tryThreadsCarouselOrPhoto(url, body, req);
-        if (threadsSpecial) return threadsSpecial;
-        return runLocalDownload(body, url, req);
+      const result = await coordinateEngineAttempts(engine, requestId, {
+        runLocal: () => downloadLimiter.run(async () => {
+          const threadsSpecial = await tryThreadsCarouselOrPhoto(url, body, req);
+          if (threadsSpecial) return threadsSpecial;
+          return runLocalDownload(body, url, req);
+        }),
+        runOfficial: () => forwardToUpstream(body, url, req)
       });
       return sendJson(res, 200, result);
     } catch (err) {
-      if (err instanceof HttpError && err.statusCode === 429) throw err;
-      localError = err;
+      if (err instanceof EngineDiagnosticError) {
+        return sendJson(res, err.statusCode, engineErrorPayload(err));
+      }
+      throw err;
     }
-
-    if (engine === 'auto' && UPSTREAM) {
-      try {
-        const fallback = await forwardToUpstream(body, url, req);
-        if (isSuccess(fallback)) return sendJson(res, 200, fallback.body);
-      } catch (_) {}
-    }
-    throw localError;
   }
 
   if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/tunnel') {

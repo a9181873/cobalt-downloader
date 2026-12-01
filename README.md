@@ -52,6 +52,36 @@ mcp_servers:
 
 ---
 
+## 引擎診斷與測試
+
+MCP 的 `cobalt_download_media` 新增選用參數 `engine_mode`：
+
+- `auto`（預設）：先使用 yt-dlp，解析失敗再嘗試官方 Cobalt。
+- `yt-dlp`：僅使用本機引擎。
+- `cobalt-official`：僅使用已設定的官方 Cobalt 上游。
+
+範例工具參數：
+
+```json
+{"url":"https://example.com/public-video","engine_mode":"auto"}
+```
+
+JSON API 使用對應欄位 `engineMode`。雙引擎失敗時，`error.attempts` 保留各引擎的 `engine`、`code`、`status_code`、`message`，並附上 `error.request_id`。NDJSON 串流的錯誤事件保留既有 `type: "error"`、`message`，額外附上 `attempts` 和 `request_id`；網頁與 MCP 都會顯示這些摘要。成功結果格式維持原樣。
+
+滿載的 429 與已取消的本機任務不會再啟動備援下載。MCP 不會將明確的 4xx API 拒絕重送到另一個 API base；網路／5xx 失敗仍保留一次有界備援。
+
+執行回歸測試（僅用 Node.js 內建模組；測試使用隔離的受控引擎與本機 HTTP fixture，不會下載外部影片）：
+
+```bash
+node --check server.js
+node --check mcp-server.js
+node --test tests/*.test.cjs
+```
+
+修改後須在實際服務主機重新建置 Docker 容器；只更新 Git 分支不會更新運行中的服務。完整影片驗收應使用一般公開影片，檢查 API 結果、實際媒體下載及 ffprobe，而不是只檢查 `/api/info`。
+
+---
+
 ## ⚖️ 免責聲明與授權 (Disclaimer & License)
 
 - 本專案程式碼以 [MIT License](LICENSE) 開源釋出，**僅供個人學習、技術研究與備份自己擁有合法權利之媒體內容使用**。

@@ -1635,6 +1635,24 @@
       }
     });
 
+    function formatDownloadError(payload, fallback = '下載失敗') {
+      const detail = payload?.error || payload || {};
+      const clean = (value) => String(value || '')
+        .replace(/https?:\/\/[^\s<>"']+/gi, '[URL]')
+        .replace(/\bBearer\s+[^\s,;]+/gi, 'Bearer [redacted]')
+        .replace(/\b(?:authorization|cookie|set-cookie)\s*[:=]\s*[^,]*/gi, '[redacted header]')
+        .replace(/[\x00-\x1f\x7f]+/g, ' ').slice(0, 240);
+      const parts = [clean(detail.message || detail.code || fallback)];
+      if (Array.isArray(detail.attempts)) {
+        for (const attempt of detail.attempts.slice(0, 2)) {
+          if (!attempt || !['yt-dlp', 'cobalt-official'].includes(attempt.engine)) continue;
+          parts.push(`${attempt.engine}: ${clean(attempt.message || attempt.code || '失敗')}`);
+        }
+      }
+      if (/^[A-Za-z0-9_-]{1,64}$/.test(detail.request_id || '')) parts.push(`request_id: ${detail.request_id}`);
+      return parts.join(' | ');
+    }
+
     function showSuccessResult(result, customApi) {
       if (result.status === 'picker' && Array.isArray(result.picker) && result.picker.length > 0) {
         downloadProgress.hidden = true;
@@ -1772,7 +1790,7 @@
           });
           const data = await response.json();
           if (!response.ok || data.status === 'error') {
-            throw new Error(data?.error?.message || data?.error?.code || '外部伺服器無法下載此連結');
+            throw new Error(formatDownloadError(data, '外部伺服器無法下載此連結'));
           }
           showSuccessResult(data, customApi);
         } else {
@@ -1787,7 +1805,7 @@
             let errMsg = `伺服器錯誤 (HTTP ${response.status})`;
             try {
               const errJson = await response.json();
-              errMsg = errJson?.error?.message || errMsg;
+              errMsg = formatDownloadError(errJson, errMsg);
             } catch (_) {}
             throw new Error(errMsg);
           }
@@ -1823,7 +1841,7 @@
                 gotDone = true;
                 showSuccessResult(msg.result, '');
               } else if (msg.type === 'error') {
-                throw new Error(msg.message || '下載失敗');
+                throw new Error(formatDownloadError(msg, '下載失敗'));
               }
             }
           }

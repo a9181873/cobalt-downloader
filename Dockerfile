@@ -1,9 +1,13 @@
-FROM node:22-alpine
+FROM node:22-bookworm-slim
 
-# 安裝 Python3、FFmpeg 與完整版 yt-dlp (含 yt-dlp-ejs 及 curl-cffi 瀏覽器指紋模擬，強化 YouTube/IG/TikTok 成功率)
-RUN apk add --no-cache python3 py3-pip ffmpeg && \
-    (pip3 install --no-cache-dir --break-system-packages -U "yt-dlp[default,curl-cffi]" || \
-     pip3 install --no-cache-dir --break-system-packages -U "yt-dlp[default]")
+# 安裝 Python3、FFmpeg、完整版 yt-dlp (含 curl-cffi Chrome TLS 指紋偽裝)、YouTube PO Token 插件與 gallery-dl (300+ 圖集平台)
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends python3 python3-pip ffmpeg ca-certificates && \
+    pip3 install --no-cache-dir --break-system-packages -U \
+      "yt-dlp[default,curl-cffi]" \
+      "bgutil-ytdlp-pot-provider" \
+      "gallery-dl" && \
+    rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
@@ -21,6 +25,6 @@ ENV COBALT_UPSTREAM_URL=http://cobalt-api:9000/
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget -qO- http://127.0.0.1:3000/api/info >/dev/null || exit 1
+  CMD node -e "fetch('http://127.0.0.1:3000/api/info').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
 CMD ["node", "server.js"]

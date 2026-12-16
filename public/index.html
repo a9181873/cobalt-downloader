@@ -1007,7 +1007,8 @@
       <strong>📡 手機直連網址</strong>
       <div class="code-row">
         <code class="code-pill" id="lanUrlDisplay">載入中...</code>
-        <button type="button" class="btn-secondary" id="copyLanUrlBtn">複製</button>
+        <button type="button" class="btn-secondary" id="copyLanUrlBtn" command="--copy" commandfor="lanUrlDisplay">複製</button>
+        <span class="copy-tip" role="status" style="font-size: 0.78rem; color: var(--accent);"></span>
       </div>
       <p style="margin: 4px 0 0; font-size: 0.8rem; color: var(--text-muted);">
         💡 若以 <code>http://</code> 區網開啟，請長按輸入框選「貼上」；部署到 Synology NAS 後搭配 Tailscale HTTPS 或群暉反向代理 HTTPS，即可解鎖一鍵讀取剪貼簿與 PWA 安裝。
@@ -1069,25 +1070,53 @@
     </div>
 
     <div class="dialog-section">
-      <strong>🍪 解鎖年齡限制 (18+) 與私人貼文（cookies.txt）</strong>
+      <strong>☁️ CookieCloud 全自動無感同步（推薦・永不過期）</strong>
       <p style="margin: 5px 0 8px; font-size: 0.82rem; color: var(--text-muted); line-height: 1.55;">
-        公開的 X (含 18+)、IG、Threads 免登入即可直接下載；若遇到 <strong>IG / Threads 年齡限制 (18+)、私人追蹤帳號或 YouTube 會員片</strong>，只要匯出一次即可讓手機、電腦與 Hermes 全自動通行：<br>
-        ① 電腦 Chrome / Edge 安裝擴充功能 <code>Get cookies.txt LOCALLY</code><br>
-        ② 先在瀏覽器登入 IG / Threads / X，點擴充功能選 <strong>Export / Copy</strong><br>
-        ③ 貼入下方並按「💾 儲存 cookies.txt」（加密隔離於 <code>data/</code>）
+        電腦 Chrome / Edge 安裝開源擴充功能 <code>CookieCloud</code>，將「伺服器地址」填下方網址、設定同一組「端對端加密密碼」，瀏覽器就會在背景自動把 IG / Threads / X / B站 / 小紅書登入狀態加密同步進伺服器：
       </p>
-      <textarea
-        id="cookiesTextArea"
-        class="url-input-control dialog-input"
-        rows="3"
-        placeholder="# Netscape HTTP Cookie File..."
-        style="font-family: ui-monospace, monospace; font-size: 0.78rem;"
-      ></textarea>
-      <div class="status-actions" style="margin-top: 8px;">
-        <button type="button" class="btn-secondary" id="clearCookiesBtn">🗑️ 清除憑證</button>
-        <button type="button" class="btn-secondary" id="uploadCookiesBtn">💾 儲存 cookies.txt</button>
+      <div class="code-row" style="margin-bottom: 8px;">
+        <code class="code-pill" id="ccEndpointDisplay">載入中...</code>
+        <button type="button" class="btn-secondary" command="--copy" commandfor="ccEndpointDisplay">複製網址</button>
+        <span class="copy-tip" role="status" style="font-size: 0.78rem; color: var(--accent);"></span>
       </div>
-      <div id="cookieSaveMsg" style="font-size: 0.81rem; margin-top: 5px;"></div>
+      <div style="display: grid; gap: 8px;">
+        <input
+          type="password"
+          id="ccPasswordInput"
+          class="url-input-control dialog-input"
+          autocomplete="new-password"
+          placeholder="設定 CookieCloud 端對端加密密碼（至少 4 碼）"
+        >
+        <input
+          type="text"
+          id="ccUuidInput"
+          class="url-input-control dialog-input"
+          placeholder="選填：指定 CookieCloud UUID（留空則首次同步自動綁定）"
+        >
+      </div>
+      <div class="status-actions" style="margin-top: 8px;">
+        <button type="button" class="btn-secondary" id="clearCcBtn">🗑️ 停用同步</button>
+        <button type="button" class="btn-launch" id="saveCcBtn" style="height: 36px; padding: 0 14px; font-size: 0.85rem;">☁️ 儲存同步設定</button>
+      </div>
+      <div id="ccStatusMsg" style="font-size: 0.81rem; margin-top: 6px; color: var(--text-muted);"></div>
+
+      <details style="margin-top: 10px;">
+        <summary style="cursor: pointer; font-size: 0.82rem; color: var(--text-muted);">📄 或手動貼上 Netscape cookies.txt（備用方式）</summary>
+        <div style="margin-top: 8px;">
+          <textarea
+            id="cookiesTextArea"
+            class="url-input-control dialog-input"
+            rows="3"
+            placeholder="# Netscape HTTP Cookie File..."
+            style="font-family: ui-monospace, monospace; font-size: 0.78rem;"
+          ></textarea>
+          <div class="status-actions" style="margin-top: 8px;">
+            <button type="button" class="btn-secondary" id="clearCookiesBtn">🗑️ 清除憑證</button>
+            <button type="button" class="btn-secondary" id="uploadCookiesBtn">💾 儲存 cookies.txt</button>
+          </div>
+          <div id="cookieSaveMsg" style="font-size: 0.81rem; margin-top: 5px;"></div>
+        </div>
+      </details>
     </div>
 
     <div class="dialog-section">
@@ -1876,18 +1905,117 @@
     });
 
     document.getElementById('openMobileBtn').addEventListener('click', () => mobileGuideDialog.showModal());
-    document.getElementById('copyLanUrlBtn').addEventListener('click', async () => {
-      const urlText = document.getElementById('lanUrlDisplay').textContent;
+
+    // Accessible Invoker Commands (--copy) with fallback & VoiceOver deduplication
+    const copyTimers = new WeakMap();
+    let lastCopyAnnouncement = '';
+    function reportCopyResult(button, ok) {
+      const tip = button.nextElementSibling;
+      clearTimeout(copyTimers.get(button));
+      button.removeAttribute('data-copied');
+      button.removeAttribute('data-failed');
+      let message = ok ? '✓ 已複製' : '複製失敗';
+      if (message === lastCopyAnnouncement) message += '\u00A0';
+      lastCopyAnnouncement = message;
+      button.setAttribute(ok ? 'data-copied' : 'data-failed', '');
+      if (tip && tip.getAttribute('role') === 'status') {
+        tip.textContent = '';
+        requestAnimationFrame(() => { tip.textContent = message; });
+      }
+      copyTimers.set(button, setTimeout(() => {
+        button.removeAttribute('data-copied');
+        button.removeAttribute('data-failed');
+        if (tip && tip.getAttribute('role') === 'status') tip.textContent = '';
+      }, 2000));
+    }
+
+    async function handleCopyCommand(button, target) {
+      if (!button || !target) return;
+      const text = target.matches('input, textarea') ? target.value.trim() : target.innerText.trim();
+      if (!text) return;
       try {
-        await navigator.clipboard.writeText(urlText);
-        document.getElementById('copyLanUrlBtn').textContent = '已複製！';
-        setTimeout(() => { document.getElementById('copyLanUrlBtn').textContent = '複製'; }, 1500);
+        await navigator.clipboard.writeText(text);
+        reportCopyResult(button, true);
+      } catch (_) {
+        reportCopyResult(button, false);
+      }
+    }
+
+    if ('CommandEvent' in window) {
+      document.addEventListener('command', (event) => {
+        if (event.command === '--copy') handleCopyCommand(event.source, event.target);
+      }, true);
+    } else {
+      document.addEventListener('click', (event) => {
+        if (event.defaultPrevented) return;
+        const button = event.target.closest('button[command="--copy"]');
+        if (!button) return;
+        const target = document.getElementById(button.getAttribute('commandfor'));
+        if (target) handleCopyCommand(button, target);
+      });
+    }
+
+    async function refreshCookieCloudStatus() {
+      const endpointEl = document.getElementById('ccEndpointDisplay');
+      const statusEl = document.getElementById('ccStatusMsg');
+      const uuidInput = document.getElementById('ccUuidInput');
+      endpointEl.textContent = `${window.location.origin}/cookiecloud`;
+      try {
+        const res = await apiFetch('/api/cookiecloud');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.pushEndpoint) endpointEl.textContent = data.pushEndpoint;
+        if (data.uuid && !uuidInput.value) uuidInput.value = data.uuid;
+        if (data.configured) {
+          statusEl.textContent = data.lastSyncAt
+            ? `✅ 自動同步運作中：已同步 ${data.cookieCount} 筆 Cookie (${data.domainCount} 個網站) • 更新於 ${new Date(data.lastSyncAt).toLocaleString()}`
+            : '🟡 已設定密碼，等待瀏覽器 CookieCloud 擴充功能首次同步...';
+        } else {
+          statusEl.textContent = '尚未啟用 CookieCloud 自動同步。';
+        }
       } catch (_) {}
-    });
+    }
 
     document.getElementById('openSettingsBtn').addEventListener('click', () => {
       customApiInput.value = localStorage.getItem(STORAGE_KEY_API) || '';
+      refreshCookieCloudStatus();
       settingsDialog.showModal();
+    });
+
+    document.getElementById('saveCcBtn').addEventListener('click', async () => {
+      const password = document.getElementById('ccPasswordInput').value.trim();
+      const uuid = document.getElementById('ccUuidInput').value.trim();
+      const statusEl = document.getElementById('ccStatusMsg');
+      try {
+        const res = await apiFetch('/api/cookiecloud', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password, uuid })
+        });
+        const data = await res.json();
+        if (data.ok) {
+          document.getElementById('ccPasswordInput').value = '';
+          if (data.uuid) document.getElementById('ccUuidInput').value = data.uuid;
+        }
+        statusEl.textContent = data.ok ? `✅ ${data.message}` : `❌ ${data.message}`;
+      } catch (err) {
+        statusEl.textContent = `❌ 設定失敗：${err.message}`;
+      }
+    });
+
+    document.getElementById('clearCcBtn').addEventListener('click', async () => {
+      const statusEl = document.getElementById('ccStatusMsg');
+      try {
+        const res = await apiFetch('/api/cookiecloud', { method: 'DELETE' });
+        const data = await res.json();
+        if (data.ok) {
+          document.getElementById('ccPasswordInput').value = '';
+          document.getElementById('ccUuidInput').value = '';
+        }
+        statusEl.textContent = data.ok ? `✅ ${data.message}` : `❌ ${data.message}`;
+      } catch (err) {
+        statusEl.textContent = `❌ 停用失敗：${err.message}`;
+      }
     });
 
     document.getElementById('saveTokenBtn').addEventListener('click', async () => {

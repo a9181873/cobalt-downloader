@@ -4,6 +4,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const os = require('os');
 const net = require('net');
 const dns = require('dns').promises;
@@ -20,9 +21,12 @@ const PLUGINS_DIR = path.join(__dirname, 'plugins');
 const DOWNLOAD_DIR = path.resolve(process.env.DOWNLOAD_DIR || path.join(__dirname, 'downloads'));
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
 const COOKIES_FILE = path.join(DATA_DIR, 'cookies.txt');
+const COOKIECLOUD_CONFIG_FILE = path.join(DATA_DIR, 'cookiecloud-config.json');
+const COOKIECLOUD_PAYLOAD_FILE = path.join(DATA_DIR, 'cookiecloud-payload.json');
 const LEGACY_COOKIE_FILES = [path.join(__dirname, 'cookies.txt'), path.join(DOWNLOAD_DIR, 'cookies.txt')];
 
 const UPSTREAM = (process.env.COBALT_UPSTREAM_URL || '').trim();
+const POT_PROVIDER_URL = (process.env.POT_PROVIDER_URL || '').trim();
 const ACCESS_TOKEN = (process.env.ACCESS_TOKEN || '').trim();
 const PUBLIC_URL = (process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '');
 const CORS_ORIGIN = (process.env.CORS_ORIGIN || '').trim();
@@ -79,6 +83,7 @@ const MIME_TYPES = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
+  '.avif': 'image/avif',
   '.ico': 'image/x-icon',
   '.gif': 'image/gif',
   '.mp4': 'video/mp4',
@@ -390,8 +395,12 @@ function baseYtDlpArgs() {
     '--no-playlist',
     '--no-warnings',
     '--socket-timeout', '20',
-    '--js-runtimes', `node:${process.execPath}`
+    '--js-runtimes', `node:${process.execPath}`,
+    '--extractor-args', 'generic:impersonate'
   ];
+  if (POT_PROVIDER_URL) {
+    args.push('--extractor-args', `youtubepot-bgutilhttp:base_url=${POT_PROVIDER_URL}`);
+  }
   if (fs.existsSync(PLUGINS_DIR)) {
     args.push('--plugin-dirs', PLUGINS_DIR);
   }
@@ -399,6 +408,219 @@ function baseYtDlpArgs() {
     args.push('--max-filesize', MAX_FILESIZE);
   }
   return args;
+}
+
+// ---------------------------------------------------------------------------
+// Built-in CookieCloud E2E Encrypted Auto-Sync Receiver & Pull Client
+// Compatible with easychen/CookieCloud (legacy CryptoJS Salted__ & aes-128-cbc-fixed + gzip)
+// ---------------------------------------------------------------------------
+function loadCookieCloudConfig() {
+  let saved = {};
+  try {
+    if (fs.existsSync(COOKIECLOUD_CONFIG_FILE)) {
+      saved = JSON.parse(fs.readFileSync(COOKIECLOUD_CONFIG_FILE, 'utf8')) || {};
+    }
+  } catch (_) {}
+  return {
+    password: String(saved.password ?? process.env.COOKIECLOUD_PASSWORD ?? '').trim(),
+    uuid: String(saved.uuid ?? process.env.COOKIECLOUD_UUID ?? '').trim(),
+    pullUrl: String(saved.pullUrl ?? process.env.COOKIECLOUD_PULL_URL ?? '').trim().replace(/\/+$/, ''),
+    lastSyncAt: saved.lastSyncAt || null,
+    cookieCount: Number(saved.cookieCount) || 0,
+    domainCount: Number(saved.domainCount) || 0
+  };
+}
+
+function saveCookieCloudConfig(cfg) {
+  fs.writeFileSync(COOKIECLOUD_CONFIG_FILE, JSON.stringify(cfg, null, 2), { encoding: 'utf8', mode: 0o600 });
+}
+
+function readCookieCloudBody(req, limitBytes = 4 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let settled = false;
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      fn(val);
+    };
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limitBytes) {
+        finish(reject, new HttpError(413, 'error.cookiecloud.too_large', 'CookieCloud 同步資料過大'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (!chunks.length) return finish(resolve, {});
+      try {
+        let buf = Buffer.concat(chunks);
+        const isGzipHeader = String(req.headers['content-encoding'] || '').toLowerCase().includes('gzip');
+        const isGzipMagic = buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
+        if (isGzipHeader || isGzipMagic) {
+          buf = zlib.gunzipSync(buf, { maxOutputLength: 10 * 1024 * 1024 });
+        }
+        const parsed = JSON.parse(buf.toString('utf8'));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid object');
+        finish(resolve, parsed);
+      } catch (_) {
+        finish(reject, new HttpError(400, 'error.cookiecloud.invalid_body', 'CookieCloud JSON/Gzip 格式錯誤'));
+      }
+    });
+    req.on('error', (err) => finish(reject, err));
+  });
+}
+
+function decryptCookieCloudMode(keyStr, encryptedB64, mode) {
+  const raw = Buffer.from(String(encryptedB64 || ''), 'base64');
+  if (!raw.length) throw new Error('empty ciphertext');
+  let outBuf;
+  if (mode === 'aes-128-cbc-fixed') {
+    const key = Buffer.from(keyStr, 'utf8'); // 16 bytes
+    const iv = Buffer.alloc(16, 0);
+    const decipher = crypto.createDecipheriv('aes-128-cbc', key, iv);
+    outBuf = Buffer.concat([decipher.update(raw), decipher.final()]);
+  } else {
+    if (raw.length < 16 || raw.subarray(0, 8).toString('latin1') !== 'Salted__') {
+      throw new Error('missing Salted__ header');
+    }
+    const salt = raw.subarray(8, 16);
+    const ciphertext = raw.subarray(16);
+    const passBuf = Buffer.from(keyStr, 'utf8');
+    let derived = Buffer.alloc(0);
+    let prev = Buffer.alloc(0);
+    while (derived.length < 48) {
+      prev = crypto.createHash('md5').update(Buffer.concat([prev, passBuf, salt])).digest();
+      derived = Buffer.concat([derived, prev]);
+    }
+    const decipher = crypto.createDecipheriv('aes-256-cbc', derived.subarray(0, 32), derived.subarray(32, 48));
+    outBuf = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  }
+  if (outBuf.length >= 2 && outBuf[0] === 0x1f && outBuf[1] === 0x8b) {
+    outBuf = zlib.gunzipSync(outBuf, { maxOutputLength: 10 * 1024 * 1024 });
+  }
+  const parsed = JSON.parse(outBuf.toString('utf8'));
+  if (!parsed || typeof parsed !== 'object' || !parsed.cookie_data || typeof parsed.cookie_data !== 'object') {
+    throw new Error('missing cookie_data');
+  }
+  return parsed;
+}
+
+function decryptCookieCloudPayload(uuid, password, encrypted, cryptoType = 'legacy') {
+  if (!uuid || !password || !encrypted) {
+    throw new HttpError(400, 'error.cookiecloud.params', '缺少 CookieCloud UUID、密碼或加密內容');
+  }
+  const keyStr = crypto.createHash('md5').update(`${uuid}-${password}`, 'utf8').digest('hex').slice(0, 16);
+  const modes = cryptoType === 'aes-128-cbc-fixed'
+    ? ['aes-128-cbc-fixed', 'legacy']
+    : ['legacy', 'aes-128-cbc-fixed'];
+  let lastErr;
+  for (const mode of modes) {
+    try {
+      return decryptCookieCloudMode(keyStr, encrypted, mode);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw new HttpError(403, 'error.cookiecloud.decrypt_failed', `CookieCloud 解密失敗，請確認端對端加密密碼一致 (${lastErr?.message || 'invalid key'})`);
+}
+
+function cookieCloudToNetscape(cookieData) {
+  const lines = [
+    '# Netscape HTTP Cookie File',
+    '# Auto-synced via Cobalt Built-in CookieCloud',
+    ''
+  ];
+  let cookieCount = 0;
+  const domainsSeen = new Set();
+
+  for (const list of Object.values(cookieData || {})) {
+    if (!Array.isArray(list)) continue;
+    for (const c of list) {
+      if (!c || typeof c !== 'object') continue;
+      let domain = String(c.domain || '').replace(/[\r\n\t\x00-\x1f]/g, '').trim();
+      const name = String(c.name || '').replace(/[\r\n\t=\x00-\x1f]/g, '').trim();
+      const value = String(c.value ?? '').replace(/[\r\n\t\x00-\x1f]/g, '');
+      if (!domain || !name) continue;
+      if (!domain.startsWith('.') && c.hostOnly === false) {
+        domain = `.${domain}`;
+      }
+      const includeSub = domain.startsWith('.') ? 'TRUE' : 'FALSE';
+      const cookiePath = String(c.path || '/').replace(/[\r\n\t\x00-\x1f]/g, '').trim() || '/';
+      const secure = c.secure ? 'TRUE' : 'FALSE';
+      const expRaw = Number(c.expirationDate ?? c.expires ?? 0);
+      const expires = Number.isFinite(expRaw) && expRaw > 0 ? Math.floor(expRaw) : 0;
+      const domainField = c.httpOnly ? `#HttpOnly_${domain}` : domain;
+
+      lines.push(`${domainField}\t${includeSub}\t${cookiePath}\t${secure}\t${expires}\t${name}\t${value}`);
+      cookieCount += 1;
+      domainsSeen.add(domain.replace(/^\.+/, '').toLowerCase());
+    }
+  }
+  return {
+    text: `${lines.join('\n')}\n`,
+    cookieCount,
+    domainCount: domainsSeen.size
+  };
+}
+
+function processCookieCloudPush(body) {
+  const uuid = String(body?.uuid || '').trim();
+  const encrypted = String(body?.encrypted || '').trim();
+  const cryptoType = String(body?.crypto_type || 'legacy').trim();
+  if (!/^[A-Za-z0-9_-]{4,80}$/.test(uuid) || !encrypted) {
+    throw new HttpError(400, 'error.cookiecloud.invalid', '無效的 CookieCloud 同步請求');
+  }
+  const cfg = loadCookieCloudConfig();
+  if (!cfg.password) {
+    throw new HttpError(403, 'error.cookiecloud.not_configured', '請先在 Cobalt 網頁 ⚙️ 設定中填寫 CookieCloud 解密密碼');
+  }
+  if (cfg.uuid && cfg.uuid !== uuid) {
+    throw new HttpError(403, 'error.cookiecloud.uuid_mismatch', 'CookieCloud UUID 與伺服器綁定值不符');
+  }
+  const decrypted = decryptCookieCloudPayload(uuid, cfg.password, encrypted, cryptoType);
+  const converted = cookieCloudToNetscape(decrypted.cookie_data);
+  if (converted.cookieCount === 0) {
+    throw new HttpError(400, 'error.cookiecloud.empty', '同步的 Cookie 內容為空');
+  }
+
+  fs.writeFileSync(COOKIES_FILE, converted.text, { encoding: 'utf8', mode: 0o600 });
+  fs.writeFileSync(
+    COOKIECLOUD_PAYLOAD_FILE,
+    JSON.stringify({ uuid, encrypted, crypto_type: cryptoType, updatedAt: new Date().toISOString() }),
+    { encoding: 'utf8', mode: 0o600 }
+  );
+  const nextCfg = {
+    ...cfg,
+    uuid,
+    lastSyncAt: new Date().toISOString(),
+    cookieCount: converted.cookieCount,
+    domainCount: converted.domainCount
+  };
+  saveCookieCloudConfig(nextCfg);
+  return nextCfg;
+}
+
+async function pullExternalCookieCloud(overrideCfg) {
+  const cfg = overrideCfg || loadCookieCloudConfig();
+  if (!cfg.pullUrl || !cfg.uuid || !cfg.password) return null;
+  const safeBase = await validateMediaUrl(cfg.pullUrl);
+  const target = `${safeBase.replace(/\/+$/, '')}/get/${encodeURIComponent(cfg.uuid)}`;
+  const resp = await fetch(target, {
+    headers: { 'Accept': 'application/json', 'User-Agent': 'CobaltCookieCloudSync/2.0' },
+    signal: AbortSignal.timeout(12000)
+  });
+  if (!resp.ok) throw new HttpError(502, 'error.cookiecloud.pull_failed', `無法從遠端 CookieCloud 拉取資料 (HTTP ${resp.status})`);
+  const payload = await resp.json();
+  if (!payload?.encrypted) throw new HttpError(400, 'error.cookiecloud.pull_empty', '遠端 CookieCloud 找不到此 UUID 的加密資料');
+  return processCookieCloudPush({
+    uuid: cfg.uuid,
+    encrypted: payload.encrypted,
+    crypto_type: payload.crypto_type || 'legacy'
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -904,6 +1126,10 @@ function normalizeSocialUrlForFallback(rawUrl) {
     const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
     if (['ddinstagram.com', 'kkinstagram.com', 'eeinstagram.com', 'vxinstagram.com', 'instafix.net'].includes(host)) {
       parsed.hostname = 'www.instagram.com';
+      return parsed.href;
+    }
+    if (['vxtiktok.com', 'tnktok.com'].includes(host)) {
+      parsed.hostname = 'www.tiktok.com';
       return parsed.href;
     }
   } catch (_) {}
@@ -1636,6 +1862,727 @@ async function tryTwitterMedia(url, bodyOrMode, req, { onEvent, signal } = {}) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Shared FFmpeg post-processor for native social video extractors
+// ---------------------------------------------------------------------------
+async function postProcessSavedVideo(saved, baseTitle, body, downloadMode, engineName, { onEvent } = {}) {
+  if (downloadMode !== 'audio' && downloadMode !== 'mute' && downloadMode !== 'gif') {
+    return {
+      status: 'tunnel',
+      id: saved.id,
+      url: saved.url,
+      filename: saved.filename,
+      size: saved.size,
+      engine: engineName
+    };
+  }
+  if (onEvent) onEvent({ type: 'stage', message: '🎬 正在使用 FFmpeg 轉換格式...' });
+  let outExt = '.mp4';
+  let ffArgs = [];
+  if (downloadMode === 'audio') {
+    const af = pick(body.audioFormat, ENUMS.audioFormat, 'mp3');
+    const ab = pick(body.audioBitrate, ENUMS.audioBitrate, '320');
+    const mapExt = { mp3: '.mp3', best: '.m4a', wav: '.wav', ogg: '.ogg', opus: '.opus' };
+    const mapCodec = {
+      mp3: ['-vn', '-c:a', 'libmp3lame', '-b:a', `${ab}k`],
+      best: ['-vn', '-c:a', 'aac', '-b:a', `${ab}k`],
+      wav: ['-vn', '-c:a', 'pcm_s16le'],
+      ogg: ['-vn', '-c:a', 'libvorbis', '-b:a', `${ab}k`],
+      opus: ['-vn', '-c:a', 'libopus', '-b:a', `${ab}k`]
+    };
+    outExt = mapExt[af];
+    ffArgs = mapCodec[af];
+  } else if (downloadMode === 'mute') {
+    outExt = '.mp4';
+    ffArgs = ['-an', '-c:v', 'copy', '-movflags', '+faststart'];
+  } else if (downloadMode === 'gif') {
+    outExt = '.gif';
+    ffArgs = ['-vf', 'fps=15,scale=480:-1:flags=lanczos'];
+  }
+  const newFilename = `${baseTitle}${outExt}`;
+  const newFilePath = path.join(DOWNLOAD_DIR, `${saved.id}_${newFilename}`);
+  await runFfmpegConvert(saved.filePath, newFilePath, ffArgs);
+  try { if (newFilePath !== saved.filePath && fs.existsSync(saved.filePath)) fs.unlinkSync(saved.filePath); } catch (_) {}
+  const stat = fs.statSync(newFilePath);
+  tunnelStore.set(saved.id, {
+    filePath: newFilePath,
+    filename: newFilename,
+    mimeType: MIME_TYPES[outExt] || 'application/octet-stream',
+    size: stat.size,
+    createdAt: Date.now()
+  });
+  return {
+    status: 'tunnel',
+    id: saved.id,
+    url: saved.url,
+    filename: newFilename,
+    size: stat.size,
+    engine: engineName
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Native Bluesky (bsky.app) helper — ATProto public API + PDS original uncompressed blob
+// ---------------------------------------------------------------------------
+const BSKY_POST_RE = /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([^/?#]+)\/post\/([A-Za-z0-9]+)/i;
+
+async function resolveAtprotoPds(did, signal) {
+  if (typeof did !== 'string') return 'https://bsky.social';
+  try {
+    const docUrl = did.startsWith('did:web:')
+      ? `https://${did.slice(8)}/.well-known/did.json`
+      : `https://plc.directory/${encodeURIComponent(did)}`;
+    const safeDocUrl = await validateMediaUrl(docUrl);
+    const doc = await fetchJsonWithSignal(safeDocUrl, 7000, signal);
+    const svc = Array.isArray(doc?.service)
+      ? doc.service.find((s) => s?.id === '#atproto_pds' || s?.type === 'AtprotoPersonalDataServer')
+      : null;
+    if (svc?.serviceEndpoint) {
+      const safePds = await validateMediaUrl(svc.serviceEndpoint);
+      return safePds.replace(/\/+$/, '');
+    }
+  } catch (_) {}
+  return 'https://bsky.social';
+}
+
+async function queryBlueskyPost(rawUrl, { signal } = {}) {
+  const m = rawUrl.match(BSKY_POST_RE);
+  if (!m) return null;
+  let actor = decodeURIComponent(m[1]);
+  const rkey = m[2];
+
+  if (!actor.startsWith('did:')) {
+    const resolved = await fetchJsonWithSignal(
+      `https://public.api.bsky.app/xrpc/com.atproto.identity.resolveHandle?handle=${encodeURIComponent(actor)}`,
+      8000,
+      signal
+    );
+    if (!resolved?.did) return null;
+    actor = resolved.did;
+  }
+
+  const uri = `at://${actor}/app.bsky.feed.post/${rkey}`;
+  const threadData = await fetchJsonWithSignal(
+    `https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?uri=${encodeURIComponent(uri)}&depth=0`,
+    9000,
+    signal
+  );
+  const post = threadData?.thread?.post;
+  if (!post) return null;
+
+  const ownerDid = post.author?.did || actor;
+  const handle = post.author?.handle || 'bsky';
+  const displayName = post.author?.displayName || handle;
+  const text = String(post.record?.text || '');
+  const embed = post.embed || {};
+  const recordEmbed = post.record?.embed || {};
+  const media = [];
+
+  const imagesView = embed.images || embed.media?.images;
+  if (Array.isArray(imagesView) && imagesView.length > 0) {
+    for (const img of imagesView) {
+      if (img?.fullsize) {
+        const extMatch = /@(png|webp|jpeg|jpg)(?:$|\?)/i.exec(img.fullsize);
+        const ext = extMatch ? `.${extMatch[1].toLowerCase().replace('jpeg', 'jpg')}` : '.jpg';
+        media.push({ type: 'photo', url: img.fullsize, thumb: img.thumb || img.fullsize, ext });
+      }
+    }
+  }
+
+  const videoCid = recordEmbed.video?.ref?.$link || recordEmbed.media?.video?.ref?.$link || embed.cid || embed.media?.cid;
+  if (videoCid) {
+    const pds = await resolveAtprotoPds(ownerDid, signal);
+    const blobUrl = `${pds}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(ownerDid)}&cid=${encodeURIComponent(videoCid)}`;
+    media.push({
+      type: 'video',
+      url: blobUrl,
+      thumb: embed.thumbnail || embed.media?.thumbnail || '',
+      ext: '.mp4'
+    });
+  }
+
+  if (!media.length) return null;
+  return { id: rkey, handle, displayName, text, media };
+}
+
+async function tryBlueskyMedia(url, bodyOrMode, req, { onEvent, signal } = {}) {
+  if (!BSKY_POST_RE.test(url)) return null;
+  const body = typeof bodyOrMode === 'object' && bodyOrMode ? bodyOrMode : { downloadMode: bodyOrMode || 'auto' };
+  const downloadMode = pick(body.downloadMode, ENUMS.downloadMode, 'auto');
+
+  let post;
+  try {
+    if (onEvent) onEvent({ type: 'stage', message: '🦋 正在透過 Bluesky 官方協定取得無損原始媒體...' });
+    post = await queryBlueskyPost(url, { signal });
+  } catch (err) {
+    if (signal?.aborted || err?.statusCode === 499) throw err;
+    return null;
+  }
+  if (!post || !post.media.length) return null;
+
+  const cleanText = post.text.replace(/\s+/g, ' ').trim().replace(/[<>:"/\\|?*\x00-\x1F]/g, '').slice(0, 45);
+  const baseTitle = cleanText ? `${cleanText} (@${post.handle})` : `bsky_${post.handle}_${post.id}`;
+
+  if (post.media.length > 1 && downloadMode === 'auto') {
+    const picker = [];
+    for (let i = 0; i < post.media.length; i += 1) {
+      const item = post.media[i];
+      const saved = await saveRemoteMediaToTunnel(
+        item.url,
+        `bsky_${post.handle}_${post.id}_${i + 1}${item.ext}`,
+        req,
+        { signal, referer: 'https://bsky.app/', sourceName: 'Bluesky', errorCode: 'error.api.bsky.cdn' }
+      );
+      picker.push({
+        type: item.type === 'video' ? '影片' : '圖片',
+        id: saved.id,
+        filename: saved.filename,
+        size: saved.size,
+        url: saved.url,
+        thumb: item.thumb
+      });
+    }
+    return { status: 'picker', picker, engine: 'bsky-native' };
+  }
+
+  const target = downloadMode === 'audio' || downloadMode === 'mute' || downloadMode === 'gif'
+    ? post.media.find((m) => m.type === 'video')
+    : post.media[0];
+  if (!target) {
+    throw new HttpError(400, 'error.api.bsky.no_video', '此 Bluesky 貼文只有圖片，無法轉為音訊或影片');
+  }
+  const saved = await saveRemoteMediaToTunnel(
+    target.url,
+    `${baseTitle}${target.ext}`,
+    req,
+    { onEvent, signal, referer: 'https://bsky.app/', sourceName: 'Bluesky', errorCode: 'error.api.bsky.cdn' }
+  );
+  if (target.type === 'video') {
+    return postProcessSavedVideo(saved, baseTitle, body, downloadMode, 'bsky-native', { onEvent });
+  }
+  return { status: 'tunnel', id: saved.id, url: saved.url, filename: saved.filename, size: saved.size, engine: 'bsky-native' };
+}
+
+// ---------------------------------------------------------------------------
+// Native TikTok & Douyin Watermark-Free Engine (HD video + Photo Mode slideshows + MP3)
+// ---------------------------------------------------------------------------
+const TIKTOK_ONLY_RE = /^https?:\/\/(?:(?:www|vm|vt|m)\.)?(?:tiktok\.com|vxtiktok\.com|tnktok\.com)\//i;
+const DOUYIN_ONLY_RE = /^https?:\/\/(?:www\.)?(?:v\.douyin\.com|douyin\.com|iesdouyin\.com)\//i;
+const TIKTOK_ANY_RE = /^https?:\/\/(?:(?:www|vm|vt|m)\.)?(?:tiktok\.com|vxtiktok\.com|tnktok\.com|v\.douyin\.com|douyin\.com|iesdouyin\.com)\//i;
+
+async function queryDouyinPost(rawUrl, { signal } = {}) {
+  let current = rawUrl;
+  if (/^https?:\/\/v\.douyin\.com\//i.test(current)) {
+    const r = await fetch(current, {
+      redirect: 'manual',
+      headers: { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148' },
+      signal: signal || AbortSignal.timeout(8000)
+    });
+    const loc = r.headers.get('location');
+    if (loc) current = await validateMediaUrl(new URL(loc, current).href);
+  }
+  const idMatch = current.match(/\/(?:video|note|slides)\/(\d{10,25})/) || current.match(/[?&]modal_id=(\d{10,25})/);
+  if (!idMatch) return null;
+  const awemeId = idMatch[1];
+  const shareResp = await fetch(`https://www.iesdouyin.com/share/video/${awemeId}/`, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1',
+      'Accept': 'text/html,application/xhtml+xml'
+    },
+    signal: signal || AbortSignal.timeout(10000)
+  });
+  if (!shareResp.ok) return null;
+  const html = await shareResp.text();
+  const routerMatch = html.match(/window\._ROUTER_DATA\s*=\s*(\{[\s\S]*?\})\s*<\/script>/);
+  if (!routerMatch) return null;
+  const routerJson = JSON.parse(routerMatch[1]);
+  const loader = routerJson?.loaderData || {};
+  let item = null;
+  for (const val of Object.values(loader)) {
+    const candidate = val?.videoInfoRes?.item_list?.[0];
+    if (candidate) { item = candidate; break; }
+  }
+  if (!item) return null;
+
+  const author = item.author?.nickname || item.author?.unique_id || 'douyin';
+  const title = String(item.desc || '');
+  const images = Array.isArray(item.images) ? item.images : [];
+  if (images.length > 0) {
+    const media = images
+      .map((img) => (Array.isArray(img?.url_list) ? img.url_list[0] : ''))
+      .filter(Boolean)
+      .map((u) => ({ type: 'photo', url: u, thumb: u, ext: '.jpg' }));
+    if (media.length) return { id: awemeId, author, title, duration: 0, musicUrl: '', media };
+  }
+  const rawVid = item.video?.play_addr?.url_list?.[0] || '';
+  if (!rawVid) return null;
+  const noWmUrl = rawVid.replace('/playwm/', '/play/').replace('ratio=720p', 'ratio=1080p');
+  const thumb = item.video?.cover?.url_list?.[0] || '';
+  return {
+    id: awemeId,
+    author,
+    title,
+    duration: Math.round((Number(item.video?.duration) || 0) / 1000),
+    musicUrl: '',
+    media: [{ type: 'video', url: noWmUrl, fallbackUrl: rawVid, thumb, ext: '.mp4' }]
+  };
+}
+
+async function queryTikTokPost(rawUrl, { signal } = {}) {
+  if (DOUYIN_ONLY_RE.test(rawUrl)) {
+    return queryDouyinPost(rawUrl, { signal });
+  }
+  if (!TIKTOK_ONLY_RE.test(rawUrl)) return null;
+  const cleanUrl = normalizeSocialUrlForFallback(rawUrl);
+  const resp = await fetch('https://www.tikwm.com/api/', {
+    method: 'POST',
+    headers: {
+      'Accept': 'application/json',
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36'
+    },
+    body: `url=${encodeURIComponent(cleanUrl)}&hd=1`,
+    signal: signal || AbortSignal.timeout(12000)
+  });
+  if (!resp.ok) return null;
+  const json = await resp.json();
+  if (json?.code !== 0 || !json?.data) return null;
+  const d = json.data;
+  const abs = (u) => (typeof u === 'string' && u ? new URL(u, 'https://www.tikwm.com').href : '');
+  const author = d.author?.unique_id || d.author?.nickname || 'tiktok';
+  const title = String(d.title || '');
+  const musicUrl = abs(d.music || d.music_info?.play || '');
+  const thumb = abs(d.origin_cover || d.cover || '');
+
+  if (Array.isArray(d.images) && d.images.length > 0) {
+    const media = d.images.map((u) => abs(u)).filter(Boolean).map((u) => ({
+      type: 'photo',
+      url: u,
+      thumb: u,
+      ext: '.jpg'
+    }));
+    if (media.length) {
+      return { id: String(d.id || 'post'), author, title, duration: Number(d.duration) || 0, musicUrl, thumb, media };
+    }
+  }
+
+  const hdUrl = abs(d.hdplay || '');
+  const sdUrl = abs(d.play || '');
+  const primaryVid = hdUrl || sdUrl;
+  if (!primaryVid) return null;
+  return {
+    id: String(d.id || 'video'),
+    author,
+    title,
+    duration: Number(d.duration) || 0,
+    musicUrl,
+    thumb,
+    media: [{ type: 'video', url: primaryVid, fallbackUrl: sdUrl && sdUrl !== primaryVid ? sdUrl : '', thumb, ext: '.mp4' }]
+  };
+}
+
+async function tryTikTokMedia(url, bodyOrMode, req, { onEvent, signal } = {}) {
+  if (!TIKTOK_ANY_RE.test(url)) return null;
+  const body = typeof bodyOrMode === 'object' && bodyOrMode ? bodyOrMode : { downloadMode: bodyOrMode || 'auto' };
+  const downloadMode = pick(body.downloadMode, ENUMS.downloadMode, 'auto');
+  const videoQuality = pick(body.videoQuality, ENUMS.videoQuality, '1080');
+
+  let post;
+  try {
+    if (onEvent) onEvent({ type: 'stage', message: '🎵 正在解析 TikTok / 抖音 無浮水印原片...' });
+    post = await queryTikTokPost(url, { signal });
+  } catch (err) {
+    if (signal?.aborted || err?.statusCode === 499) throw err;
+    return null;
+  }
+  if (!post || !post.media.length) return null;
+
+  const cleanTitle = post.title.replace(/\s+/g, ' ').trim().replace(/[<>:"/\\|?*\x00-\x1F]/g, '').slice(0, 45);
+  const baseTitle = cleanTitle ? `${cleanTitle} (@${post.author})` : `tiktok_${post.author}_${post.id}`;
+  const referer = DOUYIN_ONLY_RE.test(url) ? 'https://www.douyin.com/' : 'https://www.tiktok.com/';
+
+  // Photo Mode slideshow with audio mode requested -> download original MP3 track!
+  if (post.media[0].type === 'photo' && downloadMode === 'audio' && post.musicUrl) {
+    const savedMusic = await saveRemoteMediaToTunnel(
+      post.musicUrl,
+      `${baseTitle}.mp3`,
+      req,
+      { onEvent, signal, referer, sourceName: 'TikTok', errorCode: 'error.api.tiktok.cdn' }
+    );
+    return { status: 'tunnel', id: savedMusic.id, url: savedMusic.url, filename: savedMusic.filename, size: savedMusic.size, engine: 'tiktok-nowm' };
+  }
+
+  if (post.media.length > 1 && downloadMode === 'auto') {
+    if (onEvent) onEvent({ type: 'stage', message: `📥 正在下載無浮水印圖集 (共 ${post.media.length} 張)...` });
+    const picker = [];
+    for (let i = 0; i < post.media.length; i += 1) {
+      const item = post.media[i];
+      const saved = await saveRemoteMediaToTunnel(
+        item.url,
+        `tiktok_${post.author}_${post.id}_${i + 1}${item.ext}`,
+        req,
+        { signal, referer, sourceName: 'TikTok', errorCode: 'error.api.tiktok.cdn' }
+      );
+      picker.push({ type: '圖片', id: saved.id, filename: saved.filename, size: saved.size, url: saved.url, thumb: item.thumb });
+    }
+    return { status: 'picker', picker, engine: 'tiktok-nowm' };
+  }
+
+  const target = post.media[0];
+  if (target.type === 'photo' && downloadMode !== 'auto') {
+    throw new HttpError(400, 'error.api.tiktok.no_video', '此貼文為純照片圖集，無法轉為無聲影片或 GIF');
+  }
+
+  const preferSd = Number(videoQuality) > 0 && Number(videoQuality) <= 720 && target.fallbackUrl;
+  const primaryUrl = preferSd ? target.fallbackUrl : target.url;
+  const backupUrl = preferSd ? target.url : target.fallbackUrl;
+
+  let saved;
+  try {
+    if (onEvent) onEvent({ type: 'stage', message: '⬇️ 正在高速下載無浮水印高清檔案...' });
+    saved = await saveRemoteMediaToTunnel(
+      primaryUrl,
+      `${baseTitle}${target.ext}`,
+      req,
+      { onEvent, signal, referer, sourceName: 'TikTok', errorCode: 'error.api.tiktok.cdn' }
+    );
+  } catch (err) {
+    if (signal?.aborted || !backupUrl) return null; // Fall back cleanly to yt-dlp if CDN rejects
+    try {
+      saved = await saveRemoteMediaToTunnel(
+        backupUrl,
+        `${baseTitle}${target.ext}`,
+        req,
+        { onEvent, signal, referer, sourceName: 'TikTok', errorCode: 'error.api.tiktok.cdn' }
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  if (target.type === 'video') {
+    return postProcessSavedVideo(saved, baseTitle, body, downloadMode, 'tiktok-nowm', { onEvent });
+  }
+  return { status: 'tunnel', id: saved.id, url: saved.url, filename: saved.filename, size: saved.size, engine: 'tiktok-nowm' };
+}
+
+// ---------------------------------------------------------------------------
+// Native Xiaohongshu / RedNote (xiaohongshu.com / xhslink.com) Watermark-Free Engine
+// ---------------------------------------------------------------------------
+const XHS_ANY_RE = /^https?:\/\/(?:www\.)?(?:xiaohongshu\.com|xhslink\.com)\//i;
+
+async function queryXiaohongshuPost(rawUrl, { signal } = {}) {
+  const auth = readCookiesForDomains(['xiaohongshu.com']);
+  let current = rawUrl;
+  for (let hop = 0; hop < 2 && /^https?:\/\/(?:www\.)?xhslink\.com\//i.test(current); hop += 1) {
+    const r = await fetch(current, {
+      redirect: 'manual',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148'
+      },
+      signal: signal || AbortSignal.timeout(8000)
+    });
+    const loc = r.headers.get('location');
+    if (!loc) break;
+    current = await validateMediaUrl(new URL(loc, current).href);
+  }
+
+  const headers = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'zh-TW,zh;q=0.9,en-US;q=0.8',
+    'Referer': 'https://www.xiaohongshu.com/'
+  };
+  if (auth.cookieHeader) headers.Cookie = auth.cookieHeader;
+
+  const resp = await fetch(current, { headers, signal: signal || AbortSignal.timeout(12000) });
+  if (!resp.ok) return null;
+  const html = await resp.text();
+  const stateMatch = html.match(/window\.__INITIAL_STATE__\s*=\s*(\{[\s\S]*?\})\s*<\/script>/);
+  if (!stateMatch) return null;
+
+  const sanitizedJson = stateMatch[1].replace(/([:,\[])\s*undefined\b/g, '$1null');
+  const state = JSON.parse(sanitizedJson);
+
+  let note = state?.noteData?.data?.noteData || null;
+  if (!note && state?.note?.noteDetailMap) {
+    const firstEntry = Object.values(state.note.noteDetailMap).find((v) => v?.note);
+    note = firstEntry?.note || null;
+  }
+  if (!note || (!note.video && !Array.isArray(note.imageList))) return null;
+
+  const noteId = String(note.noteId || 'xhs');
+  const author = note.user?.nickname || 'xhs';
+  const title = String(note.title || note.desc || '').trim();
+  const toHttps = (u) => (typeof u === 'string' ? u.replace(/^http:\/\//i, 'https://') : '');
+
+  if (note.type === 'video' || note.video?.media?.stream) {
+    const streamObj = note.video?.media?.stream || {};
+    const streams = [
+      ...(Array.isArray(streamObj.h264) ? streamObj.h264 : []),
+      ...(Array.isArray(streamObj.h265) ? streamObj.h265 : [])
+    ]
+      .filter((s) => s?.masterUrl)
+      .sort((a, b) => ((b.height || 0) * (b.width || 0) - (a.height || 0) * (a.width || 0)) || ((b.avgBitrate || 0) - (a.avgBitrate || 0)));
+
+    const originKey = note.video?.consumer?.originVideoKey;
+    const originUrl = originKey ? `https://sns-video-bd.xhscdn.com/${String(originKey).replace(/^\/+/, '')}` : '';
+    const bestStream = toHttps(streams[0]?.masterUrl || '');
+    const primaryUrl = originUrl || bestStream;
+    const backupUrl = originUrl && bestStream ? bestStream : '';
+    const thumb = toHttps(note.imageList?.[0]?.urlDefault || '');
+    if (primaryUrl) {
+      return {
+        id: noteId,
+        author,
+        title,
+        media: [{ type: 'video', url: primaryUrl, fallbackUrl: backupUrl, thumb, ext: '.mp4' }]
+      };
+    }
+  }
+
+  const images = Array.isArray(note.imageList) ? note.imageList : [];
+  const media = [];
+  for (const img of images) {
+    const infoList = Array.isArray(img?.infoList) ? img.infoList : [];
+    const dft = infoList.find((i) => i?.imageScene === 'WB_DFT' && i?.url) || infoList[infoList.length - 1];
+    const imgUrl = toHttps(dft?.url || img?.urlDefault || img?.url || '');
+    if (imgUrl) {
+      media.push({ type: 'photo', url: imgUrl, thumb: imgUrl, ext: '.webp' });
+    }
+  }
+  if (!media.length) return null;
+  return { id: noteId, author, title, media };
+}
+
+async function tryXiaohongshuMedia(url, bodyOrMode, req, { onEvent, signal } = {}) {
+  if (!XHS_ANY_RE.test(url)) return null;
+  const body = typeof bodyOrMode === 'object' && bodyOrMode ? bodyOrMode : { downloadMode: bodyOrMode || 'auto' };
+  const downloadMode = pick(body.downloadMode, ENUMS.downloadMode, 'auto');
+
+  let post;
+  try {
+    if (onEvent) onEvent({ type: 'stage', message: '📕 正在解析小紅書無浮水印原片/圖集...' });
+    post = await queryXiaohongshuPost(url, { signal });
+  } catch (err) {
+    if (signal?.aborted || err?.statusCode === 499) throw err;
+    return null;
+  }
+  if (!post || !post.media.length) return null;
+
+  const cleanTitle = post.title.replace(/\s+/g, ' ').trim().replace(/[<>:"/\\|?*\x00-\x1F]/g, '').slice(0, 45);
+  const baseTitle = cleanTitle ? `${cleanTitle} (@${post.author})` : `xhs_${post.author}_${post.id}`;
+
+  if (post.media.length > 1 && downloadMode === 'auto') {
+    if (onEvent) onEvent({ type: 'stage', message: `📥 正在下載小紅書無損圖集 (共 ${post.media.length} 張)...` });
+    const picker = [];
+    for (let i = 0; i < post.media.length; i += 1) {
+      const item = post.media[i];
+      const saved = await saveRemoteMediaToTunnel(
+        item.url,
+        `xhs_${post.author}_${post.id}_${i + 1}${item.ext}`,
+        req,
+        { signal, referer: 'https://www.xiaohongshu.com/', sourceName: '小紅書', errorCode: 'error.api.xhs.cdn' }
+      );
+      picker.push({ type: '圖片', id: saved.id, filename: saved.filename, size: saved.size, url: saved.url, thumb: item.thumb });
+    }
+    return { status: 'picker', picker, engine: 'xhs-native' };
+  }
+
+  const target = downloadMode === 'audio' || downloadMode === 'mute' || downloadMode === 'gif'
+    ? post.media.find((m) => m.type === 'video')
+    : post.media[0];
+  if (!target) {
+    throw new HttpError(400, 'error.api.xhs.no_video', '此小紅書筆記為純圖集，無法轉為音訊或影片');
+  }
+
+  let saved;
+  try {
+    saved = await saveRemoteMediaToTunnel(
+      target.url,
+      `${baseTitle}${target.ext}`,
+      req,
+      { onEvent, signal, referer: 'https://www.xiaohongshu.com/', sourceName: '小紅書', errorCode: 'error.api.xhs.cdn' }
+    );
+  } catch (_) {
+    if (signal?.aborted || !target.fallbackUrl) return null;
+    try {
+      saved = await saveRemoteMediaToTunnel(
+        target.fallbackUrl,
+        `${baseTitle}${target.ext}`,
+        req,
+        { onEvent, signal, referer: 'https://www.xiaohongshu.com/', sourceName: '小紅書', errorCode: 'error.api.xhs.cdn' }
+      );
+    } catch (__) {
+      return null;
+    }
+  }
+
+  if (target.type === 'video') {
+    return postProcessSavedVideo(saved, baseTitle, body, downloadMode, 'xhs-native', { onEvent });
+  }
+  return { status: 'tunnel', id: saved.id, url: saved.url, filename: saved.filename, size: saved.size, engine: 'xhs-native' };
+}
+
+// ---------------------------------------------------------------------------
+// gallery-dl Dual-Core Engine (300+ image/gallery/comic/social platforms)
+// ---------------------------------------------------------------------------
+const GALLERY_FIRST_RE = /^https?:\/\/(?:[\w-]+\.)?(?:pixiv\.net|pximg\.net|pinterest\.[a-z.]+|pin\.it|deviantart\.com|artstation\.com|danbooru\.donmai\.us|gelbooru\.com|kemono\.(?:su|cr|party)|coomer\.(?:su|st|party)|behance\.net|flickr\.com|500px\.com|unsplash\.com)\/|^https?:\/\/(?:www\.)?imgur\.com\/(?:a|gallery)\//i;
+const GALLERY_ALLOWED_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.avif', '.gif', '.mp4', '.webm', '.mkv', '.mp3', '.m4a', '.wav', '.ogg', '.opus']);
+
+function collectFilesRecursive(dir) {
+  const found = [];
+  if (!fs.existsSync(dir)) return found;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      found.push(...collectFilesRecursive(full));
+    } else if (entry.isFile()) {
+      const ext = path.extname(entry.name).toLowerCase();
+      if (GALLERY_ALLOWED_EXTS.has(ext)) found.push(full);
+    }
+  }
+  return found.sort();
+}
+
+function runGalleryDlDownload(body, url, req, { onEvent, signal } = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      return reject(new HttpError(499, 'error.api.cancelled', '已取消下載'));
+    }
+    const jobId = crypto.randomBytes(12).toString('hex');
+    const tempDir = path.join(DOWNLOAD_DIR, `_gdl_${jobId}`);
+    fs.mkdirSync(tempDir, { recursive: true });
+
+    const optCookieSource = String(body?.cookieSource || 'none');
+    const args = [
+      '-m', 'gallery_dl',
+      '--no-mtime',
+      '--range', '1-20',
+      '-D', tempDir,
+      ...cookieArgs(optCookieSource, isOwner(req))
+    ];
+    if (MAX_FILESIZE && /^[0-9.]+[KMGTP]?$/i.test(MAX_FILESIZE)) {
+      args.push('--filesize-max', MAX_FILESIZE);
+    }
+    args.push('--', url);
+
+    if (onEvent) onEvent({ type: 'stage', message: '🖼️ 正在透過 gallery-dl 圖集引擎抓取原圖/媒體...' });
+
+    const child = spawn(PYTHON_BIN, args, { windowsHide: true, env: SUBPROCESS_ENV });
+    let stderrTail = '';
+    let settled = false;
+
+    const cleanupTemp = () => {
+      try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_) {}
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      killProcessTree(child);
+      cleanupTemp();
+      reject(new HttpError(408, 'error.api.timeout', '圖集下載逾時'));
+    }, JOB_TIMEOUT_MS);
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      killProcessTree(child);
+      setTimeout(cleanupTemp, 600);
+      reject(new HttpError(499, 'error.api.cancelled', '已取消下載'));
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
+    child.stderr.on('data', (chunk) => {
+      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-2048);
+    });
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      cleanupTemp();
+      reject(new HttpError(500, 'error.api.gallerydl.spawn', err.message || '無法啟動 gallery-dl'));
+    });
+
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+
+      const files = collectFilesRecursive(tempDir);
+      if (!files.length) {
+        cleanupTemp();
+        const errLine = stderrTail.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).pop() || '';
+        return reject(new HttpError(400, 'error.api.gallerydl.fail', errLine.slice(0, 240) || `gallery-dl 無法解析此連結 (exit ${code})`));
+      }
+
+      const movedItems = [];
+      for (const srcPath of files) {
+        const itemId = crypto.randomBytes(16).toString('hex');
+        const safeName = path.basename(srcPath).replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').slice(0, 120);
+        const destPath = path.join(DOWNLOAD_DIR, `${itemId}_${safeName}`);
+        try {
+          fs.renameSync(srcPath, destPath);
+          const stat = fs.statSync(destPath);
+          const ext = path.extname(destPath).toLowerCase();
+          const mimeType = MIME_TYPES[ext] || 'application/octet-stream';
+          tunnelStore.set(itemId, { filePath: destPath, filename: safeName, mimeType, size: stat.size, createdAt: Date.now() });
+          movedItems.push({
+            id: itemId,
+            filename: safeName,
+            size: stat.size,
+            url: `${publicBase(req)}/tunnel?id=${itemId}`,
+            isVideo: ['.mp4', '.webm', '.mkv'].includes(ext)
+          });
+        } catch (_) {}
+      }
+      cleanupTemp();
+
+      if (!movedItems.length) {
+        return reject(new HttpError(500, 'error.api.gallerydl.move', '無法保存圖集檔案'));
+      }
+      if (movedItems.length === 1) {
+        const single = movedItems[0];
+        return resolve({
+          status: 'tunnel',
+          id: single.id,
+          url: single.url,
+          filename: single.filename,
+          size: single.size,
+          engine: 'gallery-dl'
+        });
+      }
+      return resolve({
+        status: 'picker',
+        picker: movedItems.map((m) => ({
+          type: m.isVideo ? '影片' : '圖片',
+          id: m.id,
+          filename: m.filename,
+          size: m.size,
+          url: m.url
+        })),
+        engine: 'gallery-dl'
+      });
+    });
+  });
+}
+
+async function tryGalleryFirstMedia(url, body, req, { onEvent, signal } = {}) {
+  const mode = pick(body?.downloadMode, ENUMS.downloadMode, 'auto');
+  if (mode !== 'auto' || !GALLERY_FIRST_RE.test(url)) return null;
+  try {
+    return await runGalleryDlDownload(body, url, req, { onEvent, signal });
+  } catch (err) {
+    if (signal?.aborted || err?.statusCode === 499) throw err;
+    return null;
+  }
+}
+
 function killProcessTree(child) {
   if (!child || child.exitCode !== null) return;
   try {
@@ -1716,6 +2663,51 @@ async function fetchMediaPreview(url, cookieSource, owner) {
       }
     } catch (_) {}
   }
+  if (BSKY_POST_RE.test(url)) {
+    try {
+      const post = await queryBlueskyPost(url);
+      if (post && post.media.length) {
+        const caption = post.text.replace(/\s+/g, ' ').trim();
+        return {
+          title: caption.slice(0, 200) || `Bluesky @${post.handle}`,
+          uploader: String(post.displayName || `@${post.handle}`).slice(0, 120),
+          duration: 0,
+          thumbnail: post.media[0]?.thumb || '',
+          extractor: post.media.length > 1 ? `Bluesky (${post.media.length} 個媒體)` : 'Bluesky'
+        };
+      }
+    } catch (_) {}
+  }
+  if (TIKTOK_ANY_RE.test(url)) {
+    try {
+      const post = await queryTikTokPost(url);
+      if (post && post.media.length) {
+        const isDouyin = DOUYIN_ONLY_RE.test(url);
+        const label = isDouyin ? '抖音' : 'TikTok';
+        return {
+          title: post.title.replace(/\s+/g, ' ').trim().slice(0, 200) || `${label} @${post.author}`,
+          uploader: String(post.author).slice(0, 120),
+          duration: Math.round(post.duration || 0),
+          thumbnail: post.media[0]?.thumb || post.thumb || '',
+          extractor: post.media.length > 1 ? `${label} (${post.media.length} 張圖集)` : `${label} (無浮水印)`
+        };
+      }
+    } catch (_) {}
+  }
+  if (XHS_ANY_RE.test(url)) {
+    try {
+      const post = await queryXiaohongshuPost(url);
+      if (post && post.media.length) {
+        return {
+          title: post.title.replace(/\s+/g, ' ').trim().slice(0, 200) || `小紅書 @${post.author}`,
+          uploader: String(post.author).slice(0, 120),
+          duration: 0,
+          thumbnail: post.media[0]?.thumb || '',
+          extractor: post.media.length > 1 ? `小紅書 (${post.media.length} 張圖集)` : '小紅書 (無浮水印)'
+        };
+      }
+    } catch (_) {}
+  }
   const fallbackUrl = normalizeSocialUrlForFallback(url);
   const args = [...baseYtDlpArgs(), ...cookieArgs(cookieSource, owner), '--dump-single-json', '--', fallbackUrl];
   const { stdout } = await runYtDlpExec(args, { timeout: 25000, maxBuffer: 32 * 1024 * 1024 });
@@ -1750,7 +2742,7 @@ function removeJobFiles(id, keepPath) {
   }
 }
 
-function buildDownloadArgs(body, url, req, id, withProgress) {
+function buildDownloadArgs(body, url, req, id, withProgress, { impersonate = false } = {}) {
   const opt = {
     videoQuality: pick(body.videoQuality, ENUMS.videoQuality, '1080'),
     audioFormat: pick(body.audioFormat, ENUMS.audioFormat, 'mp3'),
@@ -1779,6 +2771,9 @@ function buildDownloadArgs(body, url, req, id, withProgress) {
     '--print', 'after_move:FINALPATH:%(filepath)s',
     ...cookieArgs(opt.cookieSource, isOwner(req))
   ];
+  if (impersonate) {
+    args.push('--impersonate', 'chrome');
+  }
 
   if (withProgress) {
     args.push(
@@ -1819,17 +2814,24 @@ function buildDownloadArgs(body, url, req, id, withProgress) {
   return args;
 }
 
-function runLocalDownload(body, url, req, { onEvent, signal } = {}) {
+function runYtDlpOnce(body, url, req, { onEvent, signal, impersonate = false } = {}) {
   return new Promise((resolve, reject) => {
     // 128-bit unguessable tunnel token (32 hex chars)
     const id = crypto.randomBytes(16).toString('hex');
-    const args = buildDownloadArgs(body, url, req, id, Boolean(onEvent));
+    const args = buildDownloadArgs(body, url, req, id, Boolean(onEvent), { impersonate });
 
     if (signal?.aborted) {
       return reject(new HttpError(499, 'error.api.cancelled', '已取消下載'));
     }
 
-    if (onEvent) onEvent({ type: 'stage', message: '🔍 正在解析媒體與取得最高畫質串流...' });
+    if (onEvent) {
+      onEvent({
+        type: 'stage',
+        message: impersonate
+          ? '🛡️ 偵測到反爬蟲防護，啟用 Chrome TLS 瀏覽器指紋偽裝重試...'
+          : '🔍 正在解析媒體與取得最高畫質串流...'
+      });
+    }
 
     const child = spawn(PYTHON_BIN, args, { windowsHide: true, env: SUBPROCESS_ENV });
     let finalPathFromStdout = '';
@@ -1947,6 +2949,56 @@ function runLocalDownload(body, url, req, { onEvent, signal } = {}) {
       });
     });
   });
+}
+
+async function runLocalDownload(body, url, req, { onEvent, signal } = {}) {
+  let primaryErr;
+  try {
+    return await runYtDlpOnce(body, url, req, { onEvent, signal, impersonate: false });
+  } catch (err) {
+    if (signal?.aborted || err?.statusCode === 499 || err?.statusCode === 408) throw err;
+    primaryErr = err;
+  }
+
+  // Automatic Chrome TLS fingerprint impersonation rescue on 403 / Cloudflare / anti-bot blocks
+  if (/403|Forbidden|Cloudflare|anti-bot|impersonat/i.test(String(primaryErr?.message || '')) &&
+      !/youtube\.com|youtu\.be/i.test(url) &&
+      !signal?.aborted) {
+    try {
+      return await runYtDlpOnce(body, url, req, { onEvent, signal, impersonate: true });
+    } catch (retryErr) {
+      if (signal?.aborted || retryErr?.statusCode === 499) throw retryErr;
+      primaryErr = retryErr;
+    }
+  }
+
+  // Automatic gallery-dl rescue for multi-image / illustration / social photo posts (Weibo, Reddit Gallery, Tumblr, etc.)
+  const mode = pick(body?.downloadMode, ENUMS.downloadMode, 'auto');
+  if (mode === 'auto' && !signal?.aborted && !/youtube\.com|youtu\.be/i.test(url)) {
+    try {
+      return await runGalleryDlDownload(body, url, req, { onEvent, signal });
+    } catch (gdlErr) {
+      if (signal?.aborted || gdlErr?.statusCode === 499) throw gdlErr;
+    }
+  }
+
+  throw primaryErr;
+}
+
+async function runSmartLocalPipeline(url, body, req, opts = {}) {
+  for (const extractor of [
+    tryThreadsCarouselOrPhoto,
+    tryInstagramMedia,
+    tryTwitterMedia,
+    tryBlueskyMedia,
+    tryTikTokMedia,
+    tryXiaohongshuMedia,
+    tryGalleryFirstMedia
+  ]) {
+    const res = await extractor(url, body, req, opts);
+    if (res) return res;
+  }
+  return runLocalDownload(body, normalizeSocialUrlForFallback(url), req, opts);
 }
 
 // ---------------------------------------------------------------------------
@@ -2223,13 +3275,64 @@ function serveStatic(req, res, pathname) {
 async function handle(req, res) {
   applyBaseHeaders(res);
 
+  const parsedUrl = new URL(req.url || '/', 'http://localhost');
+  const { pathname } = parsedUrl;
+
+  const isCookieCloudExtRoute =
+    pathname === '/cookiecloud' ||
+    pathname === '/cookiecloud/' ||
+    pathname === '/cookiecloud/update' ||
+    pathname === '/update' ||
+    pathname.startsWith('/cookiecloud/get/') ||
+    pathname.startsWith('/get/');
+
+  if (isCookieCloudExtRoute) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Content-Encoding, Accept, Authorization, X-Access-Token');
+  }
+
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
     return res.end();
   }
 
-  const parsedUrl = new URL(req.url || '/', 'http://localhost');
-  const { pathname } = parsedUrl;
+  // Built-in CookieCloud extension endpoints (authenticated cryptographically via E2E AES password + bound UUID)
+  if (isCookieCloudExtRoute) {
+    if (req.method === 'GET' && (pathname === '/cookiecloud' || pathname === '/cookiecloud/')) {
+      return sendJson(res, 200, { status: 'ok', service: 'cobalt-cookiecloud' });
+    }
+    if (req.method === 'POST' && (pathname === '/cookiecloud/update' || pathname === '/update')) {
+      checkAuthRateLimit(req);
+      const body = await readCookieCloudBody(req);
+      try {
+        processCookieCloudPush(body);
+        authFailures.delete(clientIp(req));
+        return sendJson(res, 200, { action: 'done' });
+      } catch (err) {
+        if (err instanceof HttpError && err.statusCode === 403) recordAuthFailure(req);
+        throw err;
+      }
+    }
+    const getMatch = pathname.match(/^(?:\/cookiecloud)?\/get\/([A-Za-z0-9_-]{4,80})$/);
+    if (req.method === 'GET' && getMatch) {
+      const reqUuid = getMatch[1];
+      let savedPayload = null;
+      try {
+        if (fs.existsSync(COOKIECLOUD_PAYLOAD_FILE)) {
+          savedPayload = JSON.parse(fs.readFileSync(COOKIECLOUD_PAYLOAD_FILE, 'utf8'));
+        }
+      } catch (_) {}
+      if (!savedPayload || savedPayload.uuid !== reqUuid) {
+        return sendJson(res, 404, { action: 'error', message: 'UUID not found' });
+      }
+      return sendJson(res, 200, {
+        encrypted: savedPayload.encrypted,
+        crypto_type: savedPayload.crypto_type || 'legacy'
+      });
+    }
+  }
+
   const isApi = pathname.startsWith('/api/') || (req.method === 'POST' && pathname === '/');
 
   if (ACCESS_TOKEN && (req.headers.authorization || req.headers['x-access-token'])) {
@@ -2241,15 +3344,28 @@ async function handle(req, res) {
   if (pathname === '/api/info' && req.method === 'GET') {
     const authorized = isAuthorized(req);
     const loopback = isLoopback(req);
+    const ccCfg = authorized ? loadCookieCloudConfig() : null;
     return sendJson(res, 200, {
       version: '10.x-dual-engine-secure',
-      engines: { ytdlp: true, cobaltOfficial: Boolean(UPSTREAM) },
+      engines: {
+        ytdlp: true,
+        galleryDl: true,
+        cobaltOfficial: Boolean(UPSTREAM),
+        potProvider: Boolean(POT_PROVIDER_URL)
+      },
       authRequired: Boolean(ACCESS_TOKEN),
       authorized,
       owner: isOwner(req),
       canOpenFolder: IS_WIN && loopback,
       canUseBrowserCookies: IS_WIN && isOwner(req),
       hasCookiesFile: authorized ? Boolean(activeCookiesFile()) : undefined,
+      cookieCloud: ccCfg ? {
+        configured: Boolean(ccCfg.password),
+        uuid: ccCfg.uuid || '',
+        lastSyncAt: ccCfg.lastSyncAt || null,
+        cookieCount: ccCfg.cookieCount || 0,
+        domainCount: ccCfg.domainCount || 0
+      } : undefined,
       lanIps: loopback ? getLanIps() : [],
       port: PORT,
       queue: authorized ? downloadLimiter.stats() : undefined
@@ -2284,6 +3400,90 @@ async function handle(req, res) {
         try { if (fs.existsSync(file)) fs.unlinkSync(file); } catch (_) {}
       }
       return sendJson(res, 200, { ok: true, message: '已清除 cookies.txt 憑證' });
+    }
+    return sendText(res, 405, 'Method Not Allowed');
+  }
+
+  if (pathname === '/api/cookiecloud') {
+    if (!isOwner(req)) {
+      return sendJson(res, 403, {
+        ok: false,
+        message: ACCESS_TOKEN
+          ? '只有擁有者可以設定 CookieCloud'
+          : '基於安全考量，請先在伺服器設定 ACCESS_TOKEN（存取密碼）後才能從遠端管理 CookieCloud'
+      });
+    }
+    if (req.method === 'GET') {
+      const cfg = loadCookieCloudConfig();
+      return sendJson(res, 200, {
+        ok: true,
+        configured: Boolean(cfg.password),
+        uuid: cfg.uuid || '',
+        pullUrl: cfg.pullUrl || '',
+        lastSyncAt: cfg.lastSyncAt || null,
+        cookieCount: cfg.cookieCount || 0,
+        domainCount: cfg.domainCount || 0,
+        pushEndpoint: `${publicBase(req)}/cookiecloud`
+      });
+    }
+    if (req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const existing = loadCookieCloudConfig();
+      const password = typeof body.password === 'string' && body.password.trim()
+        ? body.password.trim()
+        : existing.password;
+      const uuid = typeof body.uuid === 'string' ? body.uuid.trim() : existing.uuid;
+      const pullUrl = typeof body.pullUrl === 'string' ? body.pullUrl.trim().replace(/\/+$/, '') : existing.pullUrl;
+      if (!password || password.length < 4) {
+        return sendJson(res, 400, { ok: false, message: '請設定至少 4 碼的 CookieCloud 端對端加密密碼' });
+      }
+      if (uuid && !/^[A-Za-z0-9_-]{4,80}$/.test(uuid)) {
+        return sendJson(res, 400, { ok: false, message: 'UUID 格式不正確（僅限英數字、底線與連字號）' });
+      }
+      let nextCfg = {
+        ...existing,
+        password,
+        uuid,
+        pullUrl
+      };
+      saveCookieCloudConfig(nextCfg);
+
+      if (pullUrl && uuid) {
+        nextCfg = await pullExternalCookieCloud(nextCfg);
+        return sendJson(res, 200, {
+          ok: true,
+          message: `已連線遠端 CookieCloud 並成功同步 ${nextCfg.cookieCount} 筆 Cookie (${nextCfg.domainCount} 個網站)！`,
+          lastSyncAt: nextCfg.lastSyncAt,
+          cookieCount: nextCfg.cookieCount,
+          domainCount: nextCfg.domainCount,
+          uuid: nextCfg.uuid
+        });
+      }
+
+      // If browser extension pushed earlier or re-decrypting cached payload
+      if (fs.existsSync(COOKIECLOUD_PAYLOAD_FILE)) {
+        try {
+          const cached = JSON.parse(fs.readFileSync(COOKIECLOUD_PAYLOAD_FILE, 'utf8'));
+          if (cached?.encrypted && (!uuid || uuid === cached.uuid)) {
+            nextCfg = processCookieCloudPush(cached);
+          }
+        } catch (_) {}
+      }
+
+      return sendJson(res, 200, {
+        ok: true,
+        message: '已儲存 CookieCloud 設定！現在只要在瀏覽器 CookieCloud 擴充功能填入上方網址與相同密碼並按「手動同步」即可自動生效。',
+        lastSyncAt: nextCfg.lastSyncAt,
+        cookieCount: nextCfg.cookieCount,
+        domainCount: nextCfg.domainCount,
+        uuid: nextCfg.uuid
+      });
+    }
+    if (req.method === 'DELETE') {
+      for (const file of [COOKIECLOUD_CONFIG_FILE, COOKIECLOUD_PAYLOAD_FILE]) {
+        try { if (fs.existsSync(file)) fs.unlinkSync(file); } catch (_) {}
+      }
+      return sendJson(res, 200, { ok: true, message: '已清除 CookieCloud 同步設定' });
     }
     return sendText(res, 405, 'Method Not Allowed');
   }
@@ -2359,27 +3559,12 @@ async function handle(req, res) {
           if (stats.active >= MAX_JOBS) {
             sendLine({ type: 'stage', message: `⏳ 排隊等候中（前方尚有 ${stats.queued + 1} 個任務）...` });
           }
-          return downloadLimiter.run(async () => {
-            const threadsSpecial = await tryThreadsCarouselOrPhoto(url, body, req, {
+          return downloadLimiter.run(() =>
+            runSmartLocalPipeline(url, body, req, {
               onEvent: sendLine,
               signal: abortController.signal
-            });
-            if (threadsSpecial) return threadsSpecial;
-            const igSpecial = await tryInstagramMedia(url, body, req, {
-              onEvent: sendLine,
-              signal: abortController.signal
-            });
-            if (igSpecial) return igSpecial;
-            const twitterSpecial = await tryTwitterMedia(url, body, req, {
-              onEvent: sendLine,
-              signal: abortController.signal
-            });
-            if (twitterSpecial) return twitterSpecial;
-            return runLocalDownload(body, normalizeSocialUrlForFallback(url), req, {
-              onEvent: sendLine,
-              signal: abortController.signal
-            });
-          });
+            })
+          );
         },
         runOfficial: () => forwardToUpstream(body, normalizeSocialUrlForFallback(url), req),
         signal: abortController.signal,
@@ -2428,15 +3613,7 @@ async function handle(req, res) {
 
     try {
       const result = await coordinateEngineAttempts(engine, requestId, {
-        runLocal: () => downloadLimiter.run(async () => {
-          const threadsSpecial = await tryThreadsCarouselOrPhoto(url, body, req);
-          if (threadsSpecial) return threadsSpecial;
-          const igSpecial = await tryInstagramMedia(url, body, req);
-          if (igSpecial) return igSpecial;
-          const twitterSpecial = await tryTwitterMedia(url, body, req);
-          if (twitterSpecial) return twitterSpecial;
-          return runLocalDownload(body, normalizeSocialUrlForFallback(url), req);
-        }),
+        runLocal: () => downloadLimiter.run(() => runSmartLocalPipeline(url, body, req)),
         runOfficial: () => forwardToUpstream(body, normalizeSocialUrlForFallback(url), req)
       });
       return sendJson(res, 200, result);
@@ -2498,6 +3675,7 @@ function findTunnelItem(id) {
 // Housekeeping
 // ---------------------------------------------------------------------------
 function sweep() {
+  pullExternalCookieCloud().catch(() => {});
   const now = Date.now();
   for (const [id, item] of tunnelStore) {
     if (now - item.createdAt > TUNNEL_TTL_MS) tunnelStore.delete(id);

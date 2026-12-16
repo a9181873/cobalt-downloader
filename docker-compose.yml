@@ -10,6 +10,7 @@ services:
     environment:
       - PORT=3000
       - COBALT_UPSTREAM_URL=http://cobalt-api:9000/
+      - POT_PROVIDER_URL=http://bgutil-pot:4416
       - ACCESS_TOKEN=${ACCESS_TOKEN:-}
       - FILE_RETENTION_DAYS=7
       - MAX_FILESIZE=4G
@@ -21,6 +22,7 @@ services:
       - ./data:/app/data
     depends_on:
       - cobalt-api
+      - bgutil-pot
 
   cobalt-api:
     image: ghcr.io/imputnet/cobalt:latest
@@ -34,3 +36,11 @@ services:
       - API_URL=http://cobalt-api:9000/
       - CORS_WILDCARD=0
       - DURATION_LIMIT=10800
+
+  bgutil-pot:
+    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    container_name: bgutil-pot
+    init: true
+    restart: unless-stopped
+    expose:
+      - "4416"

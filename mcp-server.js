@@ -23,7 +23,7 @@ const TOOLS = [
   {
     name: 'cobalt_preview_media',
     description:
-      '查詢影音或社群貼文資訊（不下載檔案），回傳標題、作者、時長、平台與縮圖網址。支援 YouTube、Threads (threads.com/threads.net)、Instagram、TikTok、X (Twitter)、Bilibili、Facebook 等 1,800+ 網站。',
+      '查詢影音或社群貼文資訊（不下載檔案），回傳標題、作者、時長、平台與縮圖網址。支援 YouTube、Threads、Instagram、X (Twitter)、TikTok/抖音(無浮水印)、小紅書(無浮水印/圖集)、Bluesky、Pixiv、Pinterest、Bilibili、Facebook 等 2,100+ 影音與圖集網站。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -38,7 +38,7 @@ const TOOLS = [
   {
     name: 'cobalt_download_media',
     description:
-      '透過自架 Cobalt 伺服器下載影片 (.mp4)、抽取純音訊 (.mp3/.m4a/.wav，適合語音轉逐字稿與摘要)、動圖 (.gif) 或 Threads 圖片/輪播貼文。會回傳可直接下載的網址 (url)，若提供 save_to_dir 則會同步把檔案存到本機硬碟並回傳 saved_paths。',
+      '透過自架多核心 Cobalt 伺服器下載影片 (.mp4)、抽取純音訊 (.mp3/.m4a/.wav，適合語音轉逐字稿與摘要)、動圖 (.gif) 或高畫質原圖/多圖輪播（支援 YouTube PO Token、Threads、IG、X、TikTok/抖音去浮水印、小紅書原片/圖集、Bluesky 及 gallery-dl 300+ 圖集站）。會回傳可直接下載的網址 (url)，若提供 save_to_dir 則同步存到本機並回傳 saved_paths。',
     inputSchema: {
       type: 'object',
       properties: {

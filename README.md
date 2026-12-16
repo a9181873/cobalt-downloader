@@ -1,13 +1,16 @@
 ﻿# Cobalt Dual-Engine Self-Hosted Media Downloader (+ MCP Server)
 
-一個無廣告、無追蹤器的個人自架媒體下載工具，結合 **`yt-dlp` (1,800+ 網站)**、**原生 Meta Threads 解析引擎**、**原生 Instagram 解析引擎**、**原生 X (Twitter) 三層免登入解析引擎 (`FxTwitter` / `VxTwitter` / `Syndication`)** 與 **官方 `cobalt` 容器備援引擎**，並內建 **Model Context Protocol (MCP)** 伺服器供 AI Agent（如 Hermes Agent、Claude、Cursor）直接呼叫。
+一個無廣告、無追蹤器的個人自架全能媒體下載工具，結合 **`yt-dlp` (1,800+ 影音站 + `curl-cffi` 瀏覽器指紋偽裝 + YouTube `bgutil` PO Token)**、**`gallery-dl` (300+ 圖集／插畫／相簿站)**、**六大社群原生免登入無浮水印引擎（Threads、Instagram、X / Twitter、TikTok / 抖音、小紅書、Bluesky）**、**內建 `CookieCloud` 瀏覽器全自動加密同步** 與 **官方 `cobalt` 容器備援引擎**，並附帶 **MCP 伺服器** 供 AI Agent（如 Hermes Agent、Claude、Cursor）直接呼叫。
 
 ---
 
 ## ✨ 功能特色
 
-- **廣泛平台支援**：YouTube (含 4K / Shorts)、Meta Threads (單影片 / 單圖 / 多圖輪播 / 短網址)、Instagram (Reels / 單圖 / 10 圖輪播 / `/share/` 短網址，免 `curl-cffi` 即可於 NAS 執行)、X / Twitter (免登入支援一般與 18+ 敏感影片、4 圖輪播 `?name=orig` 原圖、GIF、引用貼文與 `t.co` / `fxtwitter` / `vxtwitter` 連結)、TikTok、Bilibili、Facebook、Reddit、SoundCloud 等。
-- **18+ 年齡限制與私人帳號解鎖**：網頁設定頁支援貼入 Netscape `cookies.txt`（支援 `#HttpOnly_` `sessionid` 憑證與 39 碼私密短碼），一次設定即可讓手機 PWA、電腦與 AI Agent 同步解鎖 IG / Threads / X / YouTube 受限貼文。
+- **2,100+ 影音與圖集雙核心**：
+  - **六大原生無浮水印專項引擎**：Meta Threads、Instagram (Reels / 10 圖輪播 / `/share/`)、X / Twitter (含 18+ 敏感片 / 4 圖 `?name=orig` / `t.co`)、TikTok / 抖音 (無浮水印 HD 影片 + Photo Mode 照片輪播 + 原聲 MP3)、小紅書 (無浮水印原畫影片 + 無損多圖)、Bluesky (ATProto PDS 原始無損影片與多圖)。
+  - **`gallery-dl` 圖集引擎自動接手**：支援 Pixiv、Pinterest、微博 (Weibo)、ArtStation、DeviantArt、Tumblr、Reddit 多圖相簿、Imgur、Danbooru、Kemono 等 300+ 個圖文平台。
+  - **YouTube 免登入機器人通行證 + Chrome TLS 指紋偽裝**：Docker 內建 `bgutil-ytdlp-pot-provider` 自動簽發 YouTube PO Token，並透過 Debian Slim + `curl-cffi` 突破 Cloudflare / `403` 反爬蟲阻擋。
+- **☁️ 內建 `CookieCloud` 全自動無感同步（免手動貼 `cookies.txt`）**：相容開源瀏覽器擴充功能 `CookieCloud`（支援 `legacy` 與 `aes-128-cbc-fixed` 端對端加密及 `gzip` 壓縮），瀏覽器背景自動同步最新登入狀態至 `https://你的網域/cookiecloud`，永久解鎖 IG / Threads / X / 小紅書 / B站 18+ 年齡限制與私人追蹤貼文（亦保留手動貼入 `cookies.txt` 備用）。
 - **即時串流進度與真取消鈕**：網頁顯示即時下載百分比、網速與剩餘時間，按取消會同步終止後端程序並清理暫存。
 - **手機友善 PWA 介面**：支援 iPhone (Safari 加入主畫面 / iOS 捷徑) 與 Android (Chrome 安裝應用程式與系統原生分享選單)。
 - **資安防護**：內建 SSRF 私有網段阻擋、128-bit 下載通道憑證、`ACCESS_TOKEN` 密碼驗證與防暴力破解、自動定期清理過期暫存檔 (`FILE_RETENTION_DAYS`)。
